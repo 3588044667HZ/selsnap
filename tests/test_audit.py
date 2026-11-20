@@ -10,6 +10,14 @@ def test_sanitize_type_text_is_hashed():
     assert "hunter2" not in json.dumps(args)
 
 
+def test_sanitize_js_eval_expression_is_hashed():
+    args = sanitize_arguments(
+        "js_eval", {"session": "s", "expression": "document.cookie"}
+    )
+    assert args["expression"]["len"] == 15
+    assert "document.cookie" not in json.dumps(args)
+
+
 def test_sanitize_sensitive_keys():
     args = sanitize_arguments(
         "navigate", {"url": "https://x", "token": "abc", "password": "p"}

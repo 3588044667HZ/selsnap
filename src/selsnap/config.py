@@ -41,8 +41,13 @@ class Settings:
     audit_dir: str = str(PROJECT_ROOT / "var")
     artifact_dir: str = str(PROJECT_ROOT / "var" / "artifacts")
     profile_root: str = str(PROJECT_ROOT / "var" / "profiles")
+    download_dir: str = str(PROJECT_ROOT / "var" / "downloads")
+    upload_root: str = str(PROJECT_ROOT / "var" / "uploads")
     idle_timeout: float = 7200.0
     idle_check_interval: float = 60.0
+    capture_logs: bool = True
+    js_eval_mode: str = "readonly"
+    restore_session: bool = True
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -129,6 +134,18 @@ def load_settings(argv: list[str] | None = None) -> Settings:
         ),
     )
     parser.add_argument(
+        "--download-dir",
+        default=os.environ.get(
+            "SELSNAP_DOWNLOAD_DIR", str(PROJECT_ROOT / "var" / "downloads")
+        ),
+    )
+    parser.add_argument(
+        "--upload-root",
+        default=os.environ.get(
+            "SELSNAP_UPLOAD_ROOT", str(PROJECT_ROOT / "var" / "uploads")
+        ),
+    )
+    parser.add_argument(
         "--idle-timeout",
         type=float,
         default=_env_float("SELSNAP_IDLE_TIMEOUT", 7200.0),
@@ -137,6 +154,21 @@ def load_settings(argv: list[str] | None = None) -> Settings:
         "--idle-check-interval",
         type=float,
         default=_env_float("SELSNAP_IDLE_CHECK_INTERVAL", 60.0),
+    )
+    parser.add_argument(
+        "--capture-logs",
+        action=argparse.BooleanOptionalAction,
+        default=_env_bool("SELSNAP_CAPTURE_LOGS", True),
+    )
+    parser.add_argument(
+        "--js-eval",
+        choices=("off", "readonly", "full"),
+        default=os.environ.get("SELSNAP_JS_EVAL", "readonly"),
+    )
+    parser.add_argument(
+        "--restore-session",
+        action=argparse.BooleanOptionalAction,
+        default=_env_bool("SELSNAP_RESTORE_SESSION", True),
     )
     args = parser.parse_args(argv)
     return Settings(
@@ -158,6 +190,11 @@ def load_settings(argv: list[str] | None = None) -> Settings:
         audit_dir=args.audit_dir,
         artifact_dir=args.artifact_dir,
         profile_root=args.profile_root,
+        download_dir=args.download_dir,
+        upload_root=args.upload_root,
         idle_timeout=args.idle_timeout,
         idle_check_interval=args.idle_check_interval,
+        capture_logs=args.capture_logs,
+        js_eval_mode=args.js_eval,
+        restore_session=args.restore_session,
     )

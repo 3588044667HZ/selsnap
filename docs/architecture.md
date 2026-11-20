@@ -1,7 +1,7 @@
 # selsnap — 架构决策记录（ADR-001）
 
-- 状态：M2 已实现（基线 smoke_m2 20/20）；首轮 spike 见 `docs/spike-report-2026-10-30.md`
-- 日期：2026-10-30（M2 更新：2026-11-08）
+- 状态：M3 进行中；M2 与 dev tools 三批完成（基线 pytest 133，smoke_m6 14/14）
+- 日期：2026-10-30（M3 dev tools 更新：2026-11-10）
 - 项目路径：`E:\selsnap`
 - 范围：单机 Windows、agent team（≤ 4 个 agent）网页访问
 
@@ -69,6 +69,7 @@ Agent C ─┘   Mcp-Session-Id        │
 - 会话默认私有；`session_share(session, agent, mode=read|write|revoke, ttl=...)` 授权/撤销，TTL 上限 30 天；越权返回 `forbidden`。写权限不做服务端强锁，靠 agent 协调，审计同时记录 owner 与操作者。
 - 空闲 2h 后挂起 driver（关闭浏览器、保留 profile、释放池许可）；下次访问自动恢复并重新采集快照；显式关闭或进程异常才删除会话；启动时按 profile 目录前缀清理孤儿 Chrome/chromedriver。
 - 资源隔离：每会话独立 profile，cookie/storage 不串；持久 cookie 跨模式升级与挂起恢复保留，session cookie 不保留。
+- profile 复用：`session_open(profile=...)` 串行复用登录态；同一 profile 不允许并发会话（`profile_busy`），`.owner` 文件把 profile 绑定到创建 agent（跨 agent 返回 `forbidden`）。Chrome `--restore-last-session` 保留 session cookie/localStorage，服务重启后重开同 profile 可恢复登录。
 
 ## 6. D3 技术栈与后端适配
 
@@ -132,7 +133,7 @@ Agent C ─┘   Mcp-Session-Id        │
 3. 可操作性：可见、启用、`elementFromPoint` 命中（未被遮挡）
 4. 执行；Stale / ClickIntercepted 有限重试（2 次）
 5. settle：MutationObserver 静默 300ms + `readyState` + 网络启发式（最近 500ms 无新资源请求），封顶超时
-6. 返回 `{ok, doc_id, changed, settle}`；默认附结构化 diff（`added/removed/updated` 文本行 + `*_refs` + `change_ratio`），导航/无历史快照/变化 >50%/显式 `full` 时改附完整快照
+6. 返回 `{ok, doc_id, changed, settle}`（`settle_timeout` 可按调用覆盖）；默认附结构化 diff（`added/removed/updated` 文本行 + `*_refs` + `change_ratio`），导航/无历史快照/变化 >50%/显式 `full` 时改附完整快照
 
 实现状态（M2）：`click` / `type` / `select` / `press` / `hover` / `scroll` / `click_at` 已按上述管线实现；diff 采用「结构化 patch + 渲染文本行」协议；原生 dialog 在 standard/uc/CDP 均可检测并处理。
 
@@ -140,10 +141,36 @@ Agent C ─┘   Mcp-Session-Id        │
 
 ### 7.3 截图
 
-- `screenshot` 返回 MCP image content（PNG）+ JSON 元数据，同时把产物写到 `var/artifacts/<session>/`。
+- `screenshot` 返回 MCP image content（PNG/JPEG）+ JSON 元数据，同时把产物写到 `var/artifacts/<session>/`。
 - 视口截图用驱动原生截图；整页截图用 CDP `Page.captureScreenshot(captureBeyondViewport=True)`；元素截图先滚动到视口，再整页截图按 `getBoundingClientRect + scrollX/Y` 裁剪。
 - `annotate=true` 时用 Pillow 在当前快照 ref 集合上绘制红框 + ref 标签；坐标按图片尺寸 / `scrollWidth`（或 `innerWidth`）缩放。
+- `clip`（CSS 像素）、JPEG/quality、sha256；截图前可执行 `wait_until` 渲染等待。
 - 单图上限 4000 万像素；超限返回 `screenshot_failed`。
+
+### 7.4 渲染等待与 AI 调试
+
+- `wait_until`：`load` / `domcontentloaded`（受 normal PLS 限制，best-effort）/ `networkidle` / `render` / `none`。`render` 在 settle 后若没有 meaningful/text 内容，最多再等 1.5s 首屏渲染，然后二次 settle。
+- `snapshot` 首次为空时自动执行一次 render 等待并重采；`mode="auto"` 在语义节点无可用交互元素时自动回退到 DOM 兜底（按钮/链接/输入框/`[role]`/`[tabindex]`/`[contenteditable]`/cursor:pointer/onclick/文本块），输出 `mode` 与 `interactive_count`；仍为空则返回 `diagnostics`（`no_dom` / `all_hidden` / `no_meaningful_nodes` / `render_budget`），并提示 `snapshot(mode="dom")`。
+- `element_info`：rect（视口/文档）、computed style、祖先链、遮挡与 `z-index`。
+- `query`：CSS/XPath/text 查询并登记临时 ref，复用 ref 动作管线；支持 `prefer="interactive"`、`visible_only`、`exact`；text 查询同时匹配 innerText/aria-label/关联 label/placeholder/name；`text=资料范围` 为简写，匹配时排除 script/style/svg 等，只保留最深层匹配；不穿透 iframe/closed shadow root。
+- `wait_for`：text/selector/ref/url/network_quiet，条件 AND；超时返回 `timeout` + last_state。
+
+### 7.5 资料抓取、文件流与标签页
+
+- `extract`：text/table/links 三种结构化提取，支持 CSS/XPath/text=；表格返回 headers/rows JSON，链接返回绝对 href；不生成快照。
+- `download` / `upload`：每会话下载目录（`--download-dir/<session>`），通过 CDP setDownloadBehavior 配置；download 点击 ref 后等待 `.crdownload` 完成，upload 限定 `--upload-root` 并用 send_keys/`send_file`。
+- `tabs`：list/new/switch/close；target=_blank 弹窗出现在列表；切换/新建/关闭后清空旧快照状态。
+- `cookies`：list/export/import/clear；export 写 artifact，import 支持文件/内联；审计只记录 name/domain。
+- `wait_for_response`：等待 network buffer 中匹配 URL/method/status 的已完成响应。
+- `print_to_pdf`：Chrome `Page.printToPDF`，产物写 artifact 并返回 hash。
+
+### 7.6 日志与受控 JS
+
+- `console_logs` / `network_logs` 使用会话级 ring buffer（console 1000、network 2000）。standard/uc 通过 `Driver(log_cdp_events=True)` 的 browser/performance 日志，每次 actor 命令后 drain；CDP 通过 Runtime/Log/Network 事件 handler 直接写入。
+- network 以 requestId 聚合 request/response/finished/failed；未收到响应的 pending 请求不返回。4xx/5xx 在 CDP 模式额外采集响应体（4096 字符、JSON 敏感 key 脱敏）与有限响应头；standard/uc 的 performance 日志不含响应体。
+- `js_eval` 由 `--js-eval off|readonly|full` 控制，默认 readonly；返回经 JSON 序列化的结果（Element 转 tag/ref/text/rect），max_chars 截断，timeout 尽力而为。
+- readonly 通过静态模式拦截常见 DOM/导航/网络/存储/定时器写操作，属于误操作防护，**不是安全边界**；不可信页面用 `--js-eval off`。
+- `reload`/`back`/`forward` 复用导航观察管线（wait + snapshot + challenge + auto_escalate）；`navigate` 页面加载超时返回 `partial: true` + 当前快照/ready_state，不硬失败；`viewport` 返回实际 innerWidth/innerHeight。
 
 ## 8. D7 Stealth 与绕过
 
@@ -161,7 +188,9 @@ Agent C ─┘   Mcp-Session-Id        │
 - 可选私网/元数据地址黑名单（默认禁 `169.254.169.254`；loopback 可配）。
 - Bearer 鉴权：纯 ASGI 中间件校验每个 HTTP 请求（POST/GET SSE/DELETE），token 映射 agent；未配置 token 时关闭鉴权并使用默认 agent。
 - 会话 ACL：owner + read/write/revoke share + TTL；越权 `forbidden`。
-- `js_eval` 默认关闭；上传限制在允许根目录；下载强制会话沙箱 + 大小上限（M3）。
+- `js_eval` 默认 readonly（可 `--js-eval off`）；readonly 是静态拦截，不是安全边界；上传限制在允许根目录；下载强制会话沙箱 + 大小上限（M3）。
+- profile 通过 `.owner` 文件绑定 agent，避免跨 agent 复用登录态；同 profile 不允许并发。`--restore-session`（默认 true）让 Chrome 恢复 session cookie/localStorage，进程被强杀时仍可能丢失。`cookies list/export` 会返回/写入明文 cookie，审计只记录 name/domain。
+- 上传限制在 `--upload-root`；下载进入每会话目录；cookie 导入文件限制在 upload-root/artifact 目录。
 - 会话审计 JSONL：时间、agent、owner、工具、参数（脱敏）、耗时、结果、URL、`doc_id`；`type` 文本只存长度与 SHA256 前缀；token/password/secret 参数键为 `***`。
 - 提示注入：快照剔除隐藏节点 + 来源信封，降低风险；最终防线在 agent 侧策略。
 
@@ -170,17 +199,18 @@ Agent C ─┘   Mcp-Session-Id        │
 | 组 | 工具 |
 |---|---|
 | 会话 | `session_open` `session_attach` `session_list` `session_close` `session_share` `session_escalate` |
-| 导航 | `navigate`（url/back/forward/reload） `tabs`（list/new/switch/close） |
-| 观测 | `snapshot`（full/diff，可 scope） `screenshot` `extract` `console_logs` `page_info` |
-| 动作 | `click` `click_at` `type` `press` `select` `hover` `scroll` `drag` `upload` `dialog` `captcha_solve` |
-| 等待 | `wait_for`（visible/text/url/network_quiet/dom_stable，可组合） |
-| 逃生 | `js_eval`（默认关闭） |
+| 导航 | `navigate` `reload` `back` `forward` `viewport` `tabs`（list/new/switch/close） |
+| 观测 | `snapshot` `screenshot` `extract` `element_info` `query` `page_info` `console_logs` `network_logs` |
+| 动作 | `click` `click_at` `type` `fill` `form_state` `press` `select` `hover` `scroll` `drag` `upload` `download` `dialog` `captcha_solve` |
+| 等待 | `wait_for`（visible/text/selector/ref/url/network_quiet） |
+| 逃生 | `js_eval`（默认 readonly；可 off/full） |
+| 文件/导出 | `download` `upload` `cookies` `print_to_pdf` |
 
-M2 已实现：`session_share` `session_escalate` `screenshot` `click_at` `dialog`；`tabs` `extract` `console_logs` `wait_for` `drag` `upload` `captcha_solve` 尚未实现（M3 或后续）。
+M2 已实现：`session_share` `session_escalate` `screenshot` `click_at` `dialog`。M3 dev tools 已实现：`element_info` `query` `wait_for`、截图 clip/JPEG/hash、渲染等待与空快照诊断、`console_logs` `network_logs` `js_eval`、`reload` `back` `forward` `viewport`、`extract` `upload` `download` `tabs` `cookies` `wait_for_response` `print_to_pdf`、profile 复用。`drag` `captcha_solve` 与 MCP resources 尚未实现。
 
 ## 11. D9 错误协议
 
-`stale_ref` `not_found` `not_actionable(covered|disabled|offscreen|not_editable|not_interactable)` `option_not_found` `dialog_open` `dialog_not_open` `nav_timeout` `browser_dead` `policy_blocked` `resource_busy` `timeout` `action_failed` `screenshot_failed` `session_suspended` `forbidden` `unauthorized` `challenge_detected` `captcha_present` `stealth_unavailable`
+`stale_ref` `not_found` `not_actionable(covered|disabled|offscreen|not_editable|not_interactable)` `option_not_found` `dialog_open` `dialog_not_open` `dialog_lost` `browser_dead` `policy_blocked` `resource_busy` `timeout` `action_failed` `query_failed` `screenshot_failed` `js_error` `profile_busy` `viewport_failed` `extract_failed` `download_timeout` `tab_failed` `pdf_failed` `session_suspended` `forbidden` `unauthorized` `challenge_detected` `captcha_present` `stealth_unavailable`
 
 每个错误附 `hint`；可能时附最新快照（如 `stale_ref`）或截图（如 `challenge_detected`）。
 
@@ -200,7 +230,7 @@ M2 已实现：`session_share` `session_escalate` `screenshot` `click_at` `dialo
 | M0（已完成 2026-10-30） | HTTP + 会话 actor + `navigate`/`snapshot` + ref 生命周期；pytest 16/16，smoke 8/8（standard + cdp） |
 | M1（已完成 2026-11-08） | 动作管线 + settle + 动作后 diff + 结构化错误；pytest 47/47，smoke_m0 8/8，smoke_m1 16/16（standard/uc/cdp） |
 | M2（已完成 2026-11-08） | share/ACL/TTL + 审计 JSONL + Bearer 鉴权 + 截图/标注/`click_at` + dialog + 模式升级 + 空闲挂起/孤儿清理；pytest 76/76，smoke_m0 8/8，smoke_m1 16/16，smoke_m2 20/20 |
-| M3 | frames/shadow、上传下载、secret、预算调优、CAPTCHA 实测、超时重启 |
+| M3（进行中） | ✅ dev tools 三批 + 试用修复：渲染等待、snapshot 自动等待、text 定位、element_info/query/wait_for、截图 clip/JPEG/hash、空快照诊断、console/network、js_eval 默认 readonly、history/viewport、profile 跨重启登录、extract/upload/download/tabs/cookies/wait_for_response/PDF；待做：frames/shadow、secret、CAPTCHA、超时重启、MCP resources |
 
 ## 14. 风险与缓解
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import io
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,6 +17,52 @@ if TYPE_CHECKING:
     from .sessions import SessionActor
 
 MAX_IMAGE_PIXELS = 40_000_000
+VALID_FORMATS = ("png", "jpeg", "jpg")
+
+
+def _normalize_format(image_format: str | None) -> str:
+    value = (image_format or "png").strip().lower()
+    if value not in VALID_FORMATS:
+        raise ToolError(
+            "invalid_argument", f"不支持的图片格式：{image_format}", hint="png / jpeg"
+        )
+    return "jpeg" if value == "jpg" else value
+
+
+def _validate_clip(
+    clip: Any, image: Image.Image, scale_x: float, scale_y: float
+) -> tuple[int, int, int, int]:
+    if not isinstance(clip, dict):
+        raise ToolError("invalid_argument", "clip 必须是 {x,y,width,height} 对象")
+    try:
+        x = float(clip["x"])
+        y = float(clip["y"])
+        width = float(clip["width"])
+        height = float(clip["height"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ToolError(
+            "invalid_argument", "clip 需要数字字段 x/y/width/height"
+        ) from exc
+    if width <= 0 or height <= 0:
+        raise ToolError("invalid_argument", "clip.width / clip.height 必须大于 0")
+    left = int(round(x * scale_x))
+    top = int(round(y * scale_y))
+    right = int(round((x + width) * scale_x))
+    bottom = int(round((y + height) * scale_y))
+    if right <= 0 or bottom <= 0 or left >= image.width or top >= image.height:
+        raise ToolError(
+            "invalid_argument",
+            "clip 区域完全在截图之外",
+            details={
+                "clip": clip,
+                "image": {"width": image.width, "height": image.height},
+            },
+        )
+    left = max(0, min(left, image.width - 1))
+    top = max(0, min(top, image.height - 1))
+    right = max(left + 1, min(right, image.width))
+    bottom = max(top + 1, min(bottom, image.height))
+    return left, top, right, bottom
 
 
 def _load_font(scale: float) -> ImageFont.ImageFont:
@@ -95,9 +142,34 @@ def capture_screenshot(
     ref: str | None = None,
     full_page: bool = False,
     annotate: bool = False,
+    clip: dict[str, float] | None = None,
+    image_format: str | None = "png",
+    quality: int = 85,
+    wait_until: str = "render",
+    settle_timeout: float | None = None,
+    min_nodes: int = 0,
 ) -> tuple[bytes, dict[str, Any]]:
     backend = actor.backend
+    if backend.has_dialog():
+        raise ToolError(
+            "dialog_open",
+            "页面上有未处理的对话框，无法截图",
+            hint="先用 dialog 工具 accept/dismiss 处理对话框",
+        )
     ref = normalize_ref(ref) if ref is not None else None
+    if ref is not None and clip is not None:
+        raise ToolError("invalid_argument", "ref 与 clip 不能同时使用")
+    fmt = _normalize_format(image_format)
+    if isinstance(quality, bool) or not isinstance(quality, int) or not 1 <= quality <= 100:
+        raise ToolError("invalid_argument", "quality 必须是 1..100 的整数")
+    if wait_until:
+        wait_info = backend.wait_until(
+            wait_until,
+            timeout=settle_timeout if settle_timeout is not None else settings.settle_timeout,
+            min_nodes=min_nodes,
+        )
+    else:
+        wait_info = {"wait_until": "none", "skipped": True, "elapsed_ms": 0.0}
     if ref is not None:
         current = backend.doc_id()
         if actor.last_doc_id and current != actor.last_doc_id:
@@ -197,14 +269,23 @@ def capture_screenshot(
         bottom = max(top + 1, min(bottom, image.height))
         image = image.crop((left, top, right, bottom))
 
+    if clip is not None:
+        left, top, right, bottom = _validate_clip(clip, image, scale_x, scale_y)
+        image = image.crop((left, top, right, bottom))
+
     buffer = io.BytesIO()
-    image.save(buffer, format="PNG")
+    if fmt == "jpeg":
+        image.convert("RGB").save(buffer, format="JPEG", quality=quality)
+    else:
+        image.save(buffer, format="PNG")
     data = buffer.getvalue()
+    digest = hashlib.sha256(data).hexdigest()
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
     target_dir = Path(settings.artifact_dir) / actor.name
     target_dir.mkdir(parents=True, exist_ok=True)
-    path = target_dir / f"screenshot-{stamp}.png"
+    extension = "jpg" if fmt == "jpeg" else "png"
+    path = target_dir / f"screenshot-{stamp}.{extension}"
     path.write_bytes(data)
     try:
         current_url = backend.current_url
@@ -218,12 +299,18 @@ def capture_screenshot(
         "ref": ref,
         "annotated": bool(annotate),
         "full_page": bool(need_full),
+        "format": fmt,
+        "mime_type": "image/jpeg" if fmt == "jpeg" else "image/png",
+        "quality": quality if fmt == "jpeg" else None,
+        "clip": clip,
         "width": image.width,
         "height": image.height,
         "bytes": len(data),
+        "sha256": digest,
         "path": str(path.resolve()),
         "doc_id": current_doc,
         "url": current_url,
+        "wait": wait_info,
         "captured_at": datetime.now(timezone.utc).isoformat(),
         "elapsed_ms": 0,
     }

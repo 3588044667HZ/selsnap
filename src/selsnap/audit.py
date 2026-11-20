@@ -22,6 +22,21 @@ def _digest(value: str) -> dict[str, Any]:
     }
 
 
+def _cookie_summary(value: Any) -> Any:
+    if isinstance(value, list):
+        return [
+            {
+                "name": item.get("name"),
+                "domain": item.get("domain"),
+            }
+            for item in value[:50]
+            if isinstance(item, dict)
+        ]
+    if isinstance(value, dict):
+        return {"name": value.get("name"), "domain": value.get("domain")}
+    return "***"
+
+
 def sanitize_arguments(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
     sanitized: dict[str, Any] = {}
     for key, value in arguments.items():
@@ -31,6 +46,12 @@ def sanitize_arguments(tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
             continue
         if tool == "type" and key == "text":
             sanitized[key] = _digest("" if value is None else str(value))
+            continue
+        if tool == "js_eval" and key == "expression":
+            sanitized[key] = _digest("" if value is None else str(value))
+            continue
+        if tool == "cookies" and key in ("cookies", "data"):
+            sanitized[key] = _cookie_summary(value)
             continue
         if isinstance(value, str) and len(value) > MAX_ARG_TEXT:
             sanitized[key] = value[:MAX_ARG_TEXT] + "…"

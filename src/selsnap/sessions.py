@@ -23,6 +23,44 @@ GRANT_MODES = ("read", "write", "revoke")
 MAX_SHARE_TTL = 30 * 24 * 3600
 
 
+def profile_owner_path(settings: Settings, profile: str) -> Path:
+    return Path(settings.profile_root) / f"{profile}.owner"
+
+
+def claim_profile_owner(settings: Settings, profile: str, agent: str) -> None:
+    path = profile_owner_path(settings, profile)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("x", encoding="utf-8") as handle:
+            handle.write(agent)
+        return
+    except FileExistsError:
+        pass
+    except OSError as exc:
+        raise ToolError(
+            "browser_launch_failed",
+            f"无法写入 profile 归属文件：{path}",
+            details={"error": str(exc)},
+        ) from exc
+    try:
+        owner = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return
+    if not owner:
+        try:
+            path.write_text(agent, encoding="utf-8")
+        except OSError:
+            return
+        return
+    if owner != agent:
+        raise ToolError(
+            "forbidden",
+            f"profile {profile} 归属其他 agent",
+            hint="profile 默认对创建它的 agent 私有；需要管理员删除 .owner 文件后再切换",
+            details={"profile": profile, "owner": owner},
+        )
+
+
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -42,6 +80,8 @@ class SessionActor:
         settings: Settings,
         owner: str = "local",
         auto_escalate: bool = False,
+        profile: str | None = None,
+        auto_dialog: str = "off",
     ) -> None:
         self.name = name
         self.mode = mode
@@ -49,7 +89,10 @@ class SessionActor:
         self.settings = settings
         self.owner = owner
         self.auto_escalate = bool(auto_escalate)
-        self.profile_dir = str(Path(settings.profile_root) / name)
+        self.auto_dialog = str(auto_dialog or "off")
+        self.profile_name = profile or name
+        self.profile_dir = str(Path(settings.profile_root) / self.profile_name)
+        self.download_dir = str(Path(settings.download_dir) / name)
         self.backend = self._new_backend(mode)
         self.browser_version = ""
         self.created_at = utc_now()
@@ -77,6 +120,10 @@ class SessionActor:
             headless=self.headless,
             page_load_timeout=self.settings.page_load_timeout,
             profile_dir=self.profile_dir,
+            download_dir=self.download_dir,
+            capture_logs=self.settings.capture_logs,
+            restore_session=self.settings.restore_session,
+            auto_dialog=self.auto_dialog,
         )
 
     @property
@@ -142,6 +189,10 @@ class SessionActor:
                 try:
                     return self._submit(fn, timeout or self.settings.command_timeout)
                 finally:
+                    try:
+                        self.backend.poll_logs()
+                    except Exception:
+                        log.debug("采集会话日志失败", exc_info=True)
                     self.last_used = time.monotonic()
         raise ToolError(
             "session_suspended",
@@ -243,6 +294,9 @@ class SessionActor:
             "suspended": self._suspended,
             "owner": self.owner,
             "auto_escalate": self.auto_escalate,
+            "auto_dialog": self.auto_dialog,
+            "profile": self.profile_name,
+            "download_dir": self.download_dir,
         }
         if agent is None or agent == self.owner:
             payload["shared_with"] = self.grants()
@@ -255,9 +309,27 @@ class SessionActor:
         self.last_snapshot_text = result.get("snapshot") or ""
         self.last_url = result.get("url") or ""
         stats = result.get("stats") or {}
-        counter = stats.get("ref_counter")
+        self.observe_ref_counter(stats.get("ref_counter"))
+
+    def observe_ref_counter(self, counter: Any) -> None:
         if isinstance(counter, int) and counter > self.ref_counter:
             self.ref_counter = counter
+
+    def reset_navigation_state(self) -> None:
+        self.last_doc_id = None
+        self.last_tree = None
+        self.last_snapshot_text = ""
+        self.last_url = ""
+
+    def observe_query(self, doc_id: str | None, ref_counter: Any, url: str = "") -> None:
+        # query 也能登记临时 ref；文档变化时作废旧快照对比基线
+        self.observe_ref_counter(ref_counter)
+        if doc_id and doc_id != self.last_doc_id:
+            self.last_doc_id = doc_id
+            self.last_tree = None
+            self.last_snapshot_text = ""
+            if url:
+                self.last_url = url
 
     @property
     def next_ref_base(self) -> int:
@@ -387,6 +459,7 @@ class SessionRegistry:
         self._pool = threading.BoundedSemaphore(self.settings.pool_size)
         self._closed = False
         self._permit_held: dict[str, bool] = {}
+        self._profile_owners: dict[str, str] = {}
         self._lifecycle_locks: dict[str, threading.Lock] = {}
         self._stop = threading.Event()
         self._sweeper: threading.Thread | None = None
@@ -416,13 +489,28 @@ class SessionRegistry:
         headless: bool | None = None,
         agent: str = "local",
         auto_escalate: bool = False,
+        profile: str | None = None,
+        auto_dialog: str = "off",
     ) -> dict[str, Any]:
         name = self._validate_name(name)
+        profile_name = (profile or name).strip()
+        if not NAME_RE.match(profile_name):
+            raise ToolError(
+                "invalid_argument",
+                "profile 名必须是 1-64 位字母、数字、点、下划线或短横线",
+            )
         if mode not in VALID_MODES:
             raise ToolError(
                 "invalid_mode",
                 f"未知模式：{mode}",
                 hint="可用模式：standard / uc / cdp",
+            )
+        auto_dialog = (auto_dialog or "off").strip().lower()
+        if auto_dialog not in ("off", "accept", "dismiss"):
+            raise ToolError(
+                "invalid_argument",
+                f"未知 auto_dialog：{auto_dialog}",
+                hint="off / accept / dismiss",
             )
         if not AGENT_RE.match(agent or ""):
             raise ToolError("invalid_argument", "无效的 agent 名")
@@ -433,6 +521,11 @@ class SessionRegistry:
         with self._lock:
             existing = self._sessions.get(name)
         if existing is not None:
+            if profile is not None and profile_name != existing.profile_name:
+                raise ToolError(
+                    "invalid_argument",
+                    f"会话 {name} 已使用 profile {existing.profile_name}",
+                )
             existing.require_access(agent, "write")
             self._ensure_active(name, existing)
             info = existing.info(agent)
@@ -455,11 +548,28 @@ class SessionRegistry:
                 if existing is not None:
                     self._pool.release()
                     permit_owned = False
+                    if profile is not None and profile_name != existing.profile_name:
+                        raise ToolError(
+                            "invalid_argument",
+                            f"会话 {name} 已使用 profile {existing.profile_name}",
+                        )
                     existing.require_access(agent, "write")
                     self._ensure_active(name, existing)
                     info = existing.info(agent)
                     info["reused"] = True
                     return info
+                owner_session = self._profile_owners.get(profile_name)
+                if owner_session is not None and owner_session != name:
+                    raise ToolError(
+                        "profile_busy",
+                        f"profile {profile_name} 已被会话 {owner_session} 占用",
+                        hint="同一 profile 不能被两个会话同时使用",
+                        details={
+                            "profile": profile_name,
+                            "session": owner_session,
+                        },
+                    )
+                claim_profile_owner(self.settings, profile_name, agent)
                 actor = SessionActor(
                     name,
                     mode,
@@ -467,9 +577,12 @@ class SessionRegistry:
                     self.settings,
                     owner=agent,
                     auto_escalate=auto_escalate,
+                    profile=profile_name,
+                    auto_dialog=auto_dialog,
                 )
                 self._sessions[name] = actor
                 self._permit_held[name] = True
+                self._profile_owners[profile_name] = name
                 actor._resume_hook = lambda: self._ensure_active(name, actor)
 
             try:
@@ -478,6 +591,8 @@ class SessionRegistry:
                 with self._lock:
                     self._sessions.pop(name, None)
                     self._permit_held.pop(name, None)
+                    if self._profile_owners.get(actor.profile_name) == name:
+                        self._profile_owners.pop(actor.profile_name, None)
                 actor.close()
                 if isinstance(exc, ToolError):
                     raise
@@ -566,6 +681,9 @@ class SessionRegistry:
             actor.close()
         if held:
             self._pool.release()
+        with self._lock:
+            if self._profile_owners.get(actor.profile_name) == name:
+                self._profile_owners.pop(actor.profile_name, None)
         info["closed"] = True
         return info
 
@@ -644,6 +762,7 @@ class SessionRegistry:
             actors = list(self._sessions.values())
             self._sessions.clear()
             self._permit_held.clear()
+            self._profile_owners.clear()
         for actor in actors:
             try:
                 actor.close()

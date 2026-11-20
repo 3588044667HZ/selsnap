@@ -1,9 +1,9 @@
 # selsnap 项目交接文档
 
-- 日期：2026-11-08
+- 日期：2026-11-11
 - 仓库：`E:\selsnap`（remote：https://github.com/3588044667HZ/selsnap.git）
-- 分支：`main`；已推送提交：`743a471`（M0），M1/M2 见 `git log -1`
-- 当前状态：**M2 完成**（导航 + 快照 + 动作 + 团队共享/审计/鉴权 + 截图 + 模式升级），下一步 M3
+- 分支：`main`；已推送：`743a471`（M0）、`e985a7d`（M1+M2）；M3 dev tools 改动尚未提交
+- 当前状态：**M3 进行中**：M2 全部完成，dev tools 三批已完成（渲染等待/snapshot 自动等待/text 定位/element_info/query/wait_for/截图增强/空快照诊断；console/network/js_eval/history/viewport/profile；extract/upload/download/tabs/cookies/wait_for_response/PDF）；2026-11-20 新增 DOM 兜底快照、受控表单 fill/form_state、navigate partial、auto_dialog、CDP 4xx/5xx 响应体、health/version；iframe/shadow、secret、CAPTCHA、超时重启、MCP resources 待做
 - 本地未跟踪：`opencode.json`、`.opencode/`、`.idea/`
 
 ## 0. 新会话快速恢复
@@ -23,13 +23,17 @@ E:\selsnap\.venv\Scripts\python.exe -m pytest -q
 E:\selsnap\.venv\Scripts\python.exe scripts\smoke_m0.py
 E:\selsnap\.venv\Scripts\python.exe scripts\smoke_m1.py
 E:\selsnap\.venv\Scripts\python.exe scripts\smoke_m2.py
+E:\selsnap\.venv\Scripts\python.exe scripts\smoke_m3.py
+E:\selsnap\.venv\Scripts\python.exe scripts\smoke_m4.py
+E:\selsnap\.venv\Scripts\python.exe scripts\smoke_m5.py
+E:\selsnap\.venv\Scripts\python.exe scripts\smoke_m6.py
 ```
 
-预期：`76 passed`；smoke_m0 `{"checks": 8, "failed": [], ...}`；smoke_m1 `{"checks": 16, "failed": [], ...}`；smoke_m2 `{"checks": 20, "failed": [], ...}`。
+预期：`133 passed`；smoke_m0 `{"checks": 8, "failed": [], ...}`；smoke_m1 `{"checks": 16, "failed": [], ...}`；smoke_m2 `{"checks": 20, "failed": [], ...}`；smoke_m3 `{"checks": 20, "failed": [], ...}`；smoke_m4 `{"checks": 16, "failed": [], ...}`；smoke_m5 `{"checks": 6, "failed": [], ...}`；smoke_m6 `{"checks": 14, "failed": [], ...}`。
 
 可直接复制给新会话的提示词：
 
-> 继续开发 E:\selsnap（selsnap 项目）。先读 docs/handover.md、docs/architecture.md 和 README.md。当前 M0/M1/M2 已完成（M0 已推送，M1/M2 本地未提交）。先跑 pytest、scripts/smoke_m0.py、smoke_m1.py、smoke_m2.py 确认基线，然后按 handover 的 M3 计划实现 iframe/shadow 完善、上传下载、secret 注入、CAPTCHA 实测与超时重启。
+> 继续开发 E:\selsnap（selsnap 项目）。先读 docs/handover.md、docs/architecture.md 和 README.md。当前 M0/M1/M2 与 M3 dev tools 两批已完成（M0 已推送，其余本地未提交）。先跑 pytest 和 smoke_m0/m1/m2/m3/m4/m5/m6 确认基线，然后按 handover 的 M3 剩余计划实现 iframe/shadow、secret、CAPTCHA、超时重启与 MCP resources。
 
 ## 1. 项目是什么
 
@@ -64,7 +68,12 @@ E:\selsnap\
 │  ├─ sessions.py             # SessionActor（线程+队列+ACL+挂起）、SessionRegistry（池/空闲清扫）
 │  ├─ snapshot.py             # 注入 JS（语义遍历）+ Python 文本渲染/预算/diff
 │  ├─ actions.py              # 动作管线：ref 探测、可操作性、重试、settle、观察与 diff
-│  ├─ screenshots.py          # 视口/整页/元素截图、Pillow ref 标注、产物落盘
+│  ├─ elements.py             # element_info / query 的注入 JS、selector 校验
+│  ├─ waits.py                # wait_for 条件轮询
+│  ├─ logs.py                 # console/network ring buffer 与 level/url 过滤
+│  ├─ js_eval.py              # js_eval 只读守卫、序列化包装、模块校验
+│  ├─ extract.py              # text/table/links 结构化提取
+│  ├─ screenshots.py          # 视口/整页/元素/clip 截图、JPEG、hash、Pillow ref 标注
 │  ├─ maintenance.py          # 启动时清理孤儿 Chrome/chromedriver
 │  └─ server.py               # MCPServer、18 个工具、URL 策略、uvicorn+鉴权、main()
 ├─ tests\
@@ -76,10 +85,18 @@ E:\selsnap\
 │  ├─ test_sessions_lifecycle.py # 挂起/恢复/自动恢复 hook
 │  ├─ test_challenge.py       # challenge 规则
 │  ├─ test_screenshot_annotate.py # 标注绘制/缩放/越界
+│  ├─ test_devtools.py        # diagnostics/selector/clip/wait 校验
+│  ├─ test_logs.py            # console/network 缓冲与过滤
+│  ├─ test_js_eval.py         # 只读守卫/序列化/校验
+│  ├─ test_profile.py         # profile owner 归属
 │  └─ test_url_policy.py      # scheme/凭据/无 scheme/端口
 ├─ scripts\smoke_m0.py        # 端到端 M0：起服务 → MCP 客户端 → standard+cdp
 ├─ scripts\smoke_m1.py        # 端到端 M1：动作、diff、stale_ref、standard/uc/cdp
 ├─ scripts\smoke_m2.py        # 端到端 M2：双 agent ACL/TTL、401、审计、截图、dialog、escalate、idle
+├─ scripts\smoke_m3.py        # 端到端 dev tools：延迟渲染、首屏截图、query/element_info/wait_for
+├─ scripts\smoke_m4.py        # 端到端 dev tools 2：日志、js_eval、history、viewport、profile
+├─ scripts\smoke_m5.py        # 端到端 dev tools 2 修复：snapshot 自动等待/text/js_eval/restart
+├─ scripts\smoke_m6.py        # 端到端 dev tools 3：extract/upload/download/tabs/cookies/response/PDF
 ├─ spikes\                    # 历史验证脚本与结果（含旧路径，见 §12）
 ├─ browsers\                  # 项目内 CFT Chrome（被 git 忽略）
 └─ .venv\                     # Python 虚拟环境（被 git 忽略）
@@ -110,6 +127,7 @@ E:\selsnap\.venv\Scripts\python.exe -m pip install -e E:\selsnap --no-deps
 ```
 
 > 若项目目录再次移动，必须重跑上面的 editable 安装；Windows venv 本身可随目录移动，但 `.pth` 指向旧 `src` 路径。
+> 版本号唯一来源是 `src/selsnap/__init__.py` 的 `__version__`（pyproject 用 dynamic attr）；改版本后必须重装 editable，否则 `importlib.metadata.version("selsnap")` 仍是旧值。
 
 下载 Chrome 的注意点：
 
@@ -164,10 +182,18 @@ opencode 配置（`E:\selsnap\opencode.json`，未提交）：
 | `session_close(name)` | 关闭并释放浏览器（仅 owner） |
 | `session_share(name, agent, mode, ttl)` | read/write/revoke 共享，可选 TTL |
 | `session_escalate(session, mode)` | standard → uc → cdp，同 profile 重启并恢复 URL |
-| `navigate(session, url)` | 导航；自动返回快照与 challenge 检测 |
+| `navigate(session, url, wait_until, settle_timeout, min_nodes)` | 导航；等待首屏后返回快照与 challenge |
+| `reload` / `back` / `forward` | 刷新/历史导航，返回快照 |
+| `viewport(session, width, height)` | 设置窗口并返回实际视口 |
 | `snapshot(session)` | 返回当前页面语义快照 |
 | `page_info(session)` | URL、标题、`doc_id`、`readyState`、challenge |
-| `screenshot(session, ref, full_page, annotate)` | PNG image content + 元数据 |
+| `element_info(session, ref｜selector, kind)` | rect、computed style、祖先链、遮挡 |
+| `query(session, selector, kind, limit)` | CSS/XPath 查询，登记临时 ref |
+| `wait_for(session, text/selector/ref/url/..., timeout)` | 条件等待（AND） |
+| `console_logs(session, level, text_contains, limit, clear)` | console 日志 |
+| `network_logs(session, url_contains, limit, clear)` | 网络请求概览 |
+| `js_eval(session, expression, await_promise, timeout, max_chars)` | 受控 JS 表达式 |
+| `screenshot(session, ref, full_page, annotate, clip, format, quality)` | image content + hash/等待元数据 |
 | `click(session, ref, button, count, full)` | 左键/右键单击、左键双击 |
 | `click_at(session, x, y, button, count, full)` | 按视口坐标点击 |
 | `type(session, ref, text, clear, submit, full)` | 清空后输入，可选 Enter 提交 |
@@ -176,6 +202,8 @@ opencode 配置（`E:\selsnap\opencode.json`，未提交）：
 | `hover(session, ref, full)` | 鼠标悬停 |
 | `scroll(session, ref, dy, full)` | 页面滚动或滚动元素到视口中央 |
 | `dialog(session, action, text, full)` | 处理原生 alert/confirm/prompt |
+
+`navigate` / `session_escalate` / `screenshot` 及所有动作支持 `settle_timeout` 覆盖；`navigate` 额外支持 `wait_until` / `min_nodes`。
 
 - URL 策略：仅 http/https；拒绝 URL 内凭据；无 scheme 自动补 `https://`
 - 浏览器池：`threading.BoundedSemaphore(4)`；第 5 个请求最多等 30s，然后 `resource_busy`
@@ -227,6 +255,34 @@ opencode 配置（`E:\selsnap\opencode.json`，未提交）：
 - **对话框**：standard/uc 走 Selenium alert API；CDP 注册 `Page.javascriptDialogOpening/Closed` 事件并通过 `Page.handleJavaScriptDialog` 处理。
 - **模式升级**：`session_escalate` 关闭当前 driver，以同一 profile 重启到目标模式并恢复 URL；`session_open(auto_escalate=true)` 在导航检测到挑战页时自动升级。每会话 profile 位于 `var/profiles/<name>`，持久 cookie 可跨重启保留。
 - **空闲生命周期**：默认 2h 未使用后挂起（关闭浏览器、保留 profile、释放池许可）；再次访问 `get`/`call` 自动恢复并重新采集快照。启动时按 profile 根目录清理孤儿 Chrome，并清理 venv 下父进程已消失的 chromedriver。
+
+### 5.3 AI 调试 dev tools（M3 第一批）
+
+- **渲染等待**：`navigate` / `screenshot` / `session_escalate` 支持 `wait_until=load|domcontentloaded|networkidle|render|none`、`settle_timeout`、`min_nodes`。`render` = readyState complete + MutationObserver/网络静默 + 空壳内容宽限（最多 1.5s 等待 meaningful/text 出现）；实现见 `BrowserBackend.wait_until`。
+- **element_info**：`ref` 或 `selector`（CSS/XPath/text）返回 viewport rect、document rect、computed style（position/z-index/display/visibility/overflow/transform/pointer-events）、祖先链、visibility/covered/disabled/checked、attributes。用于弹层定位与布局断言。
+- **query**：CSS/XPath/text 查询（`text=资料范围` 简写），最多 50 个匹配，返回临时 `ref` + rect/text/visible/covered；ref 写入 `data-mcp-ref` 并推进会话 ref 计数器，可直接交给 click/type 等动作。适合快照预算裁剪或 ref 失效后的二次定位。
+- **wait_for**：text（innerText 包含）/ selector / ref / url（包含）/ network_quiet；条件之间为 AND；支持 `state=visible|attached|hidden`、timeout、poll。超时返回 `timeout` + last_state。
+- **截图增强**：`clip={x,y,width,height}`（视口坐标；整页为文档坐标）、`format=png|jpeg`、`quality`、`sha256`；截图前可等待渲染。`ref` 与 `clip` 互斥。
+- **snapshot 自动等待**：`snapshot` 首次采集为空时会自动执行一次 `wait_until=render` 并重采，返回 `auto_wait`；可用 `wait_until=none` 关闭。
+- **空快照诊断**：`navigate`/`snapshot` 在快照为空时返回 `diagnostics: {empty, reason, hint, stats}`，reason 取值 `no_dom` / `all_hidden` / `no_meaningful_nodes` / `render_budget`，用于区分“未渲染”“全隐藏”“无 role 文本”“预算截断”。
+
+### 5.4 前端调试与导航（M3 dev tools 第二批）
+
+- **console_logs**：返回会话缓冲的 console 条目（time/level/text/source）；支持 level 逗号过滤、文本包含、limit 1..500、clear。standard/uc 来自 `Driver(log_cdp_events=True)` 的 browser 日志，CDP 来自 `Runtime.consoleAPICalled` / `Runtime.ExceptionThrown` / `Log.entryAdded`。
+- **network_logs**：返回已完成请求的 method/url/status/ms/mime/error；支持 URL 包含、limit、clear。standard/uc 解析 performance 日志的 Network 事件，CDP 用 Network 事件 handler；请求/响应/完成/失败按 requestId 聚合，未收到响应的 pending 请求不返回。
+- **js_eval**：`--js-eval off|readonly|full`（默认 readonly）。readonly 对常见写操作做静态拦截（DOM 写入、事件、导航、存储、网络、定时器、eval/Function），但仍**不是安全边界**；返回 JSON 序列化结果（DOM 节点转 tag/ref/text/rect），有 max_chars 截断与 timeout。写入类表达式在 readonly 下返回 `policy_blocked`。
+- **history/viewport**：`reload` / `back` / `forward` 走 `_observe_navigation`，返回快照、challenge、wait；`viewport(width,height)` 设置窗口并返回实际 innerWidth/innerHeight（含滚动条/窗口边框差异）。
+- **profile 复用**：`session_open(profile="login")` 使用 `var/profiles/login`；同一 profile 只允许一个活跃会话（`profile_busy`），归属写入 `var/profiles/<profile>.owner`，其他 agent 复用返回 `forbidden`。Chrome 加 `--restore-last-session` 后 session cookie + localStorage 可跨服务重启恢复；重开时只保留当前标签页。
+
+### 5.5 资料抓取与文件流（M3 dev tools 第三批）
+
+- **extract**：`mode=text|table|links`，`selector` 可选（CSS/XPath/text=），缺省 body。text 返回 innerText（max_chars）；table 返回 caption/headers/rows/row_count/column_count/truncated；links 返回 text/href/ref/visible/target。
+- **download**：点击 ref 触发下载，轮询会话下载目录（`--download-dir/<session>`）直到 `.crdownload` 完成；返回 name/path/bytes/mtime。只支持页面点击触发的下载。
+- **upload**：`paths` 必须位于 `--upload-root` 下；standard/uc 用 `send_keys` 多路径，CDP 用 `send_file`；支持多文件 input。
+- **tabs**：`list` / `new` / `switch` / `close`；`new` 可带 url 与 window；target=_blank 弹窗出现在 list 中，按 index 接管。切换/新建/关闭后旧 ref 失效（会话快照状态被清空），需重新 snapshot/query。
+- **cookies**：`list` / `export` / `import` / `clear`。export 写入 `--artifact-dir/<session>/cookies-*.json` 并返回 sha256；import 支持 `path`（限制在 upload-root/artifact 目录）或内联 `cookies` 数组；审计只记录 name/domain，不记录 value。
+- **wait_for_response**：在 network buffer 中等待已完成响应；支持 `url_contains` / `url_regex`（二选一）、method、status、timeout、poll、clear。`clear` 会清空 network 缓冲后等待新响应。
+- **print_to_pdf**：Chrome `Page.printToPDF`，可配 landscape/print_background/paper size/margin；写 artifact 目录，返回 path/bytes/sha256。
 
 ## 6. 关键实现细节与坑（务必读）
 
@@ -298,13 +354,49 @@ opencode 配置（`E:\selsnap\opencode.json`，未提交）：
 - **空闲挂起**：`SessionActor.suspend()` 关闭浏览器并保留 profile；registry 释放池许可；`call()` 在检测到挂起时调用 `_resume_hook`（`_ensure_active`）重新申请许可并恢复。suspend 内还有一次 idle 复核，避免浏览器启动期间被误挂起。
 - **孤儿清理**：`maintenance.cleanup_orphans` 用 psutil 按 profile 根目录匹配 chrome 命令行；对 venv 下 seleniumbase chromedriver，仅当父进程已消失时清理，避免误杀另一个运行中的 selsnap。
 
+### 6.8 M3 dev tools 实现细节
+
+- **render 等待宽限**：`settle` 只能观察到“当下没有动静”，无法知道未来定时器；`wait_until=render` 在 settle 后若 `meaningful_count==0 && text_len==0`，最多再等 1.5s（受 settle_timeout 约束）等待 SPA 首屏，然后二次 settle。这个宽限是启发式，不是通用保证；更慢/条件复杂的页面用 `wait_for`。
+- **DOM 就绪语义**：当前 Driver 使用默认 `pageLoadStrategy=normal`，`driver.get` 已等到 load，因此 `domcontentloaded` 只能 best-effort；若将来需要真正的 early-return，需要改会话级 eager 或 CDP 导航事件。
+- **query 与 ref**：`query` 直接写 `data-mcp-ref` 并推进 `data-mcp-ref-counter`；返回的 `ref_counter` 通过 `SessionActor.observe_query` 回写，保证后续快照和跨文档 ref 基数一致。`query` 也会在缺 `data-mcp-doc` 时创建 doc_id，并更新会话 last_doc（清空旧 last_tree），因此 query 返回的 ref 可立即动作。
+- **wait_for 轮询**：在 actor 线程内执行 JS 轮询，条件 AND；selector 语法错误立即 `invalid_argument`，其他 JS 错误继续重试直到 timeout。`network_quiet` 用 `performance.getEntriesByType("resource").length` 稳定判断，要求 readyState complete。`wait_for` 的 actor.call 超时按 `max(command_timeout, timeout+10)` 放宽。
+- **截图坐标**：clip 使用 CSS 像素；viewport 截图按 `image.width/innerWidth` 缩放，整页按 `image.width/scrollWidth`；ref 截图仍先整页再按 `rect + scrollX/Y` 裁剪。JPEG 在裁剪/标注后转码，返回 `mime_type` 与 sha256。
+- **空快照诊断**：`snapshot_diagnostics` 只看统计字段，不重新执行快照；reason 依次按 total/visible/included/rendered 判断。
+
+### 6.9 M3 dev tools 第二批细节
+
+- **日志采集方式**：standard/uc 依赖 `Driver(log_cdp_events=True)` 设置 `goog:loggingPrefs`；`get_log("performance")` 解析 Network 事件，`get_log("browser")` 读取 console。每次 actor 命令结束都会 `poll_logs()`，因此日志会跨工具调用累积；若 `get_log` 不支持（后端/选项不匹配），会置 `_logs_unavailable` 并让工具返回 `enabled: false`。
+- **network 聚合**：以 `requestId` 维护 pending entry；response 时入 ring，loadingFinished 更新 ms，loadingFailed 记 error；未响应请求不返回。ring 容量 console 1000 / network 2000，超出丢最旧。
+- **CDP 日志域**：open 时注册 Runtime/Network/Log handler，并显式 `Runtime.enable` / `Network.enable` / `Log.enable`；事件回调直接写 LogCollector，不走 actor 线程。
+- **js_eval 包装**：表达式通过 `eval(EXPR)` 执行（`EXPR` 由 JSON 注入），结果用带 Element/Node/Error/BigInt/Circular 处理的 replacer 序列化；DOM 元素返回 tag/id/class/ref/text/rect，而不是整棵对象。`await_promise` 用 async IIFE + `execute_async_script`；CDP 的 timeout 用 `asyncio.wait_for`，页面里同步死循环仍可能无法中断，因此不可信页面用 `--js-eval off`。默认是 readonly。
+- **profile 归属**：`claim_profile_owner` 用独占创建 `.owner` 文件；已存在且 agent 不同 → `forbidden`，空文件首次写入。profile 占用映射 `_profile_owners` 只在会话关闭/启动失败时释放；挂起会话仍保留占用。
+- **viewport**：CDP `set_window_rect`、WebDriver `set_window_size` 设置的是窗口尺寸，不是严格的 viewport；返回实际 innerWidth/innerHeight，agent 应以返回值判断断点是否生效。
+- **text 定位**：`text=xxx` 简写会转为 kind=text；遍历 `body *`，排除 script/style/svg 等，按 innerText/textContent/aria-label 做去空白、大小写不敏感包含匹配，并过滤掉有匹配后代的祖先，保留最深层匹配。
+- **restore session**：standard/uc 传 `chromium_arg=--restore-last-session`，CDP 传 `browser_args`；打开后关闭多余恢复标签页，只保留当前页。quit 前 sleep 0.1s 给 localStorage/session 状态刷盘。
+
+### 6.10 资料抓取/文件流/标签页细节
+
+- **下载行为**：open 后调用 CDP `Browser.setDownloadBehavior`（standard/uc 失败时回退 `Page.setDownloadBehavior`），目录为 `settings.download_dir/<session>`。`wait_for_new_downloads` 以 baseline（path/bytes/mtime）识别新文件，只把非 `.crdownload`/`.tmp` 文件视为完成；超时返回 `download_timeout` 和 partial 列表。
+- **上传路径**：server 层 `_resolve_within` 做白名单校验（`--upload-root`），必须是已存在文件；standard/uc 用 `send_keys("
+".join(paths))`，CDP 用 element `send_file(*paths)`。隐藏 file input 也可直接发送，不经过 actionability。
+- **tabs 实现**：standard 保存原 active handle，逐个切换读取 URL/title 后恢复；CDP 用 `get_tabs()`/`switch_to_tab()`，新建用 `open_new_tab`。新/切/关后清空 last_doc/last_tree，避免旧 ref 命中另一个 tab。CDP 的 target title 可能滞后，URL 更可靠。
+- **cookie 导入导出**：export 用 `Network.getAllCookies`（CDP 用 network.get_all_cookies）；import standard 用 `Network.setCookies`（过滤 CookieParam 字段），CDP 用 `CookieParam` dataclass 并转换 sameSite 枚举。cookie 导出/列表是敏感数据，审计只记录 name/domain。
+- **wait_for_response**：复用 network ring buffer；默认会返回调用前已缓冲的匹配响应，若只想等待新响应，先 `network_logs(clear=True)` 或 `wait_for_response(clear=True)` 再触发请求。
+- **PDF**：standard/uc 用 `Page.printToPDF` 返回 base64；CDP 用 `page.send(print_to_pdf(...))` 返回 `(data, stream)`，取第一项解码。页面渲染前等待复用 `wait_until`。
+- **extract**：表格以 `thead` 最后一行或首行 `th` 为 header，其余行作为 data；不展开 colspan/rowspan。text 定位复用 textMatches（排除 script/style/svg）。
+
 ## 7. 已知限制
 
 - 共享写权限不做服务端强锁；多个 agent 同时写同一会话需自行协调
 - 审计写本地 JSONL，不做集中日志、签名或防篡改
 - 截图上限 4000 万像素；超长页面直接返回 `screenshot_failed`
 - 元素截图基于当前整页渲染，不展开 iframe / closed shadow root
-- 模式升级只保留持久 cookie；无 expiry 的 session cookie 会丢失
+- 正常退出时 `--restore-last-session` 可保留 session cookie/localStorage；进程被强杀时仍可能丢失
+- 服务重启后会话对象不保留，需要用相同 name/profile 重新 session_open
+- `js_eval` readonly 只是静态黑名单，不是安全边界；不可信页面保持 `--js-eval off`
+- standard/uc 的 console 文本带 URL/行号前缀；network 只返回已收到响应的请求，ring 超限丢旧日志
+- `text=` 只做去空白、大小写不敏感的包含匹配，不做正则；不穿透 iframe/closed shadow root
+- `snapshot` 空结果自动等待会增加最长约 settle_timeout 的延迟
 - 命令超时后不会自动重启会话（M3）
 - 动作后 diff 只按 ref 对比；跨文档导航直接返回完整快照，不做行级 diff
 - 自定义下拉（非原生 select）需用 click 序列操作
@@ -312,43 +404,54 @@ opencode 配置（`E:\selsnap\opencode.json`，未提交）：
 - 仅 HTTP 传输，没有 stdio；opencode 用 remote 配置
 - 空闲 2h 挂起，但不会删除 profile；profile 会持续占用磁盘
 - 跨源 iframe 不展开；closed shadow root 不可见
+- `extract` 表格不展开 colspan/rowspan；链接只取 `a[href]`
+- `download` 只支持页面点击触发的下载；上传文件必须位于 `--upload-root`
+- `tabs` 切换/新建/关闭后旧 ref 失效，需要重新 snapshot/query
+- `cookies list/export` 返回明文 cookie value，注意访问控制
+- `print_to_pdf` 暂不支持 page_ranges/header/footer
+- MCP resources 尚未实现，截图/PDF/下载文件只返回路径
 - Windows 优先验证（代码本身未绑定平台，但默认浏览器路径按项目目录）
-- 状态：**M2，不适合生产**
+- 状态：**M3 进行中，不适合生产**
 
-## 8. 下一步：M3（建议实施顺序）
+## 8. 下一步：M3 剩余项（建议实施顺序）
+
+> 已完成：dev tools 三批（渲染等待、element_info、query、wait_for、截图、空快照诊断；console/network、js_eval、history/viewport、profile；extract、upload/download、tabs、cookies、wait_for_response、PDF，见 5.3/5.4/5.5）。
 
 1. **iframe / Shadow DOM 完善**
    - 同源 iframe 内联快照与动作（ref 空间不冲突）
    - 跨源 iframe 通过 `snapshot scope=<ref>` 单帧快照；动作在 frame 内定位
-   - open shadow root 已支持；closed root 继续标注为不可见
-2. **上传 / 下载**
-   - `upload(session, ref, paths)`：路径白名单、会话沙箱
-   - `download` 事件监听、文件大小上限、产物落盘与审计
-3. **secret 注入**
+   - open shadow root 已由 snapshot 支持；query/element_info 目前不穿透，需补
+2. **secret 注入**
    - `${secret:NAME}` 服务端替换（type 的文本不进入模型上下文）
    - secret 只存在服务端配置/环境，不写审计/日志
-4. **CAPTCHA best-effort**
+3. **CAPTCHA best-effort**
    - `captcha_solve(session)`；失败返回截图 + `captcha_present`
    - 区分 Turnstile/reCAPTCHA/hCaptcha 的实测覆盖率
-5. **超时重启**
-   - 命令超时后安全回收 actor，重建 backend（保留 profile），标记会话可恢复
+4. **超时重启 / 崩溃恢复**
+   - 命令超时或 backend 断开后安全回收 actor，重建 backend（保留 profile），标记会话可恢复
    - 避免超时命令仍在 actor 中继续执行造成竞态
+5. **MCP resources（可选）**
+   - 把截图/PDF/下载文件暴露为 MCP resources 或 resource link，客户端可直接读取
 6. **性能与稳定性**
    - 大 DOM / SPA 快照预算调优；snapshot p50 目标
-   - 截图 p95、动作 p95 纳入 smoke 输出
+   - 截图/PDF/动作 p95 纳入 smoke 输出
    - 空闲挂起/恢复的并发测试（池满时恢复返回 `resource_busy`）
 
 验收建议：
 
-- pytest 增加 iframe/upload/secret/timeout 单测
-- smoke_m3 覆盖同源 iframe、上传下载、secret 替换、CAPTCHA 演示页、超时重启
+- pytest 增加 iframe/secret/timeout 单测
+- 后续 smoke 覆盖同源 iframe、secret 替换、CAPTCHA 演示页、超时重启、MCP resources
 - 审计确认 secret 与上传路径不泄露
 
-## 9. M2 验收记录
+## 9. 验收记录（M2 + M3 dev tools）
 
-- 单测 76 个：`pytest -q`
-- smoke_m0 8 项、smoke_m1 16 项、smoke_m2 20 项全部通过
+- 单测 133 个：`pytest -q`
+- smoke_m0 8 项、smoke_m1 16 项、smoke_m2 20 项、smoke_m3 20 项、smoke_m4 16 项、smoke_m5 6 项、smoke_m6 14 项全部通过
 - smoke_m2 覆盖：双 agent share/read/write/TTL/revoke、401、审计脱敏、视口/整页/元素截图、`click_at`、`dialog accept`、`session_escalate`、`auto_escalate`、空闲挂起/自动恢复
+- smoke_m3 覆盖：延迟渲染等待、首次截图默认等待、clip/JPEG/hash、element_info、query CSS/XPath + 临时 ref 动作、wait_for text/ref/url/network_quiet/超时、空快照 diagnostics、CDP query/element_info
+- smoke_m4 覆盖：console/network 采集与过滤、js_eval readonly 拦截、viewport、reload/back/forward、profile 并发占用/跨 agent 隔离/顺序复用、CDP 日志与 js_eval
+- smoke_m5 覆盖：navigate 后首次 snapshot 自动等待、text= 定位、js_eval 默认 readonly、服务重启后同 profile 恢复 session cookie + localStorage
+- smoke_m6 覆盖：extract text/table/links、download/upload、tabs 新建/切换/关闭/弹窗接管、cookies export/import/clear、wait_for_response、print_to_pdf、cookie 审计脱敏
 - 截图实测：viewport 1424x1785、full page 1409x4000、element 220x60；整页标注正常
 - 动作实测（demo 页，standard）：click ~0.82s、type ~0.78s、select ~0.78s（含 settle 与快照），满足 p50 < 1.2s
 - Chrome 156 stealth 结论（spike，非 SLA）：
@@ -360,7 +463,8 @@ opencode 配置（`E:\selsnap\opencode.json`，未提交）：
 ## 10. Git / 发布状态
 
 - remote：`origin https://github.com/3588044667HZ/selsnap.git`
-- 已推送：`743a471`（M0）；M1/M2 提交见 `git log -1`
+- 已推送：`743a471`（M0）、`e985a7d`（M1+M2）
+- 未提交：M3 dev tools 三批 + 试用修复（elements/waits/logs/js_eval/extract/smoke_m3-m6 等）
 - 本地未跟踪：`opencode.json`、`.opencode/`、`.idea/`
 - License：MIT
 - PyPI 包名 `selsnap` 目前可用（`selenium-mcp` 已被同名项目占用，勿使用）

@@ -383,7 +383,9 @@ def match_option(option: str, options: list[dict[str, Any]]) -> dict[str, Any]:
     )
 
 
-def check_actionability(probe: dict[str, Any], mode: str) -> None:
+def check_actionability(
+    probe: dict[str, Any], mode: str, allow_covered: bool = False
+) -> None:
     ref = probe.get("ref") or ""
     if not probe.get("found"):
         raise ToolError(
@@ -407,7 +409,7 @@ def check_actionability(probe: dict[str, Any], mode: str) -> None:
             hint="先滚动页面或等待元素出现",
             details={**details, "reason": "offscreen"},
         )
-    if mode in ("click", "hover") and probe.get("covered"):
+    if mode in ("click", "hover") and probe.get("covered") and not allow_covered:
         raise ToolError(
             "not_actionable",
             "元素被其他节点遮挡",
@@ -435,8 +437,16 @@ class ActionRunner:
         self.actor = actor
         self.backend: "BrowserBackend" = actor.backend
         self.settings = settings
+        self._dialog_auto: dict[str, Any] | None = None
 
-    def click(self, ref: str, button: str = "left", count: int = 1, full: bool = False) -> dict[str, Any]:
+    def click(
+        self,
+        ref: str,
+        button: str = "left",
+        count: int = 1,
+        full: bool = False,
+        settle_timeout: float | None = None,
+    ) -> dict[str, Any]:
         ref = normalize_ref(ref)
         if button not in BUTTONS:
             raise ToolError("invalid_argument", f"不支持的鼠标键：{button}", hint="可用：left / right")
@@ -445,7 +455,7 @@ class ActionRunner:
         if button == "right" and count != 1:
             raise ToolError("invalid_argument", "右键双击暂不支持")
         self._run(ref, "click", lambda: self.backend.click_ref(ref, button=button, count=count))
-        return self._observe("click", ref, full)
+        return self._observe("click", ref, full, settle_timeout=settle_timeout)
 
     def type_text(
         self,
@@ -454,6 +464,7 @@ class ActionRunner:
         clear: bool = True,
         submit: bool = False,
         full: bool = False,
+        settle_timeout: float | None = None,
     ) -> dict[str, Any]:
         ref = normalize_ref(ref)
         value = "" if text is None else str(text)
@@ -464,9 +475,70 @@ class ActionRunner:
             "type",
             lambda: self.backend.type_ref(ref, value, clear=bool(clear), submit=bool(submit)),
         )
-        return self._observe("type", ref, full, extra={"typed_chars": len(value)})
+        return self._observe(
+            "type",
+            ref,
+            full,
+            extra={"typed_chars": len(value)},
+            settle_timeout=settle_timeout,
+        )
 
-    def select(self, ref: str, option: str, full: bool = False) -> dict[str, Any]:
+    def fill(
+        self,
+        ref: str,
+        value: str,
+        verify: bool = True,
+        full: bool = False,
+        settle_timeout: float | None = None,
+    ) -> dict[str, Any]:
+        ref = normalize_ref(ref)
+        text = "" if value is None else str(value)
+        if len(text) > MAX_TYPED_CHARS:
+            raise ToolError("invalid_argument", f"文本过长（上限 {MAX_TYPED_CHARS} 字符）")
+        result = self._run(
+            ref,
+            "type",
+            lambda: self.backend.fill_ref(ref, text, clear=True, verify=bool(verify)),
+        )
+        data = result if isinstance(result, dict) else {}
+        if not data.get("found"):
+            raise ToolError(
+                "stale_ref",
+                "输入框已不存在于当前页面",
+                hint="重新调用 snapshot 获取最新 ref",
+                details={"ref": ref},
+            )
+        if not data.get("editable"):
+            raise ToolError(
+                "not_actionable",
+                "目标不是可编辑的输入框或可编辑区域",
+                hint="确认 ref 指向 input/textarea/contenteditable",
+                details={"ref": ref, "tag": data.get("tag"), "reason": "not_editable"},
+            )
+        extra: dict[str, Any] = {
+            "value": data.get("value"),
+            "value_len": data.get("value_len"),
+            "verified": bool(data.get("verified")),
+            "validation_message": data.get("validation_message") or None,
+            "form_error": data.get("form_error") or None,
+        }
+        if verify and not data.get("verified"):
+            extra["verify_hint"] = "页面值与写入值不一致；检查是否有格式化/掩码或受控组件拦截"
+        return self._observe(
+            "fill",
+            ref,
+            full,
+            extra=extra,
+            settle_timeout=settle_timeout,
+        )
+
+    def select(
+        self,
+        ref: str,
+        option: str,
+        full: bool = False,
+        settle_timeout: float | None = None,
+    ) -> dict[str, Any]:
         ref = normalize_ref(ref)
         self._assert_doc()
         data = self.backend.select_options(ref)
@@ -481,23 +553,48 @@ class ActionRunner:
             )
         matched = match_option(option, data.get("options") or [])
         self._run(ref, "select", lambda: self.backend.select_option(ref, matched["index"]))
-        return self._observe("select", ref, full, extra={"option": matched})
+        return self._observe(
+            "select",
+            ref,
+            full,
+            extra={"option": matched},
+            settle_timeout=settle_timeout,
+        )
 
-    def press(self, keys: str, ref: str | None = None, full: bool = False) -> dict[str, Any]:
+    def press(
+        self,
+        keys: str,
+        ref: str | None = None,
+        full: bool = False,
+        settle_timeout: float | None = None,
+    ) -> dict[str, Any]:
         parsed = parse_key_spec(keys)
         if ref is None:
             self.backend.press_keys(parsed, ref=None)
         else:
             ref = normalize_ref(ref)
             self._run(ref, "press", lambda: self.backend.press_keys(parsed, ref=ref))
-        return self._observe("press", ref, full, extra={"keys": keys})
+        return self._observe(
+            "press", ref, full, extra={"keys": keys}, settle_timeout=settle_timeout
+        )
 
-    def hover(self, ref: str, full: bool = False) -> dict[str, Any]:
+    def hover(
+        self,
+        ref: str,
+        full: bool = False,
+        settle_timeout: float | None = None,
+    ) -> dict[str, Any]:
         ref = normalize_ref(ref)
         self._run(ref, "hover", lambda: self.backend.hover_ref(ref))
-        return self._observe("hover", ref, full)
+        return self._observe("hover", ref, full, settle_timeout=settle_timeout)
 
-    def scroll(self, ref: str | None = None, dy: int = 600, full: bool = False) -> dict[str, Any]:
+    def scroll(
+        self,
+        ref: str | None = None,
+        dy: int = 600,
+        full: bool = False,
+        settle_timeout: float | None = None,
+    ) -> dict[str, Any]:
         if not isinstance(dy, int) or isinstance(dy, bool):
             raise ToolError("invalid_argument", "dy 必须是整数")
         if dy == 0:
@@ -512,7 +609,9 @@ class ActionRunner:
             data = self.backend.scroll_ref_into_view(ref)
             if not data.get("found"):
                 raise ToolError("stale_ref", "元素已不存在", details={"ref": ref})
-        return self._observe("scroll", ref, full, extra={"dy": dy})
+        return self._observe(
+            "scroll", ref, full, extra={"dy": dy}, settle_timeout=settle_timeout
+        )
 
     def click_at(
         self,
@@ -521,6 +620,7 @@ class ActionRunner:
         button: str = "left",
         count: int = 1,
         full: bool = False,
+        settle_timeout: float | None = None,
     ) -> dict[str, Any]:
         for name, value in (("x", x), ("y", y)):
             if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -559,14 +659,31 @@ class ActionRunner:
                 "target_ref": point.get("ref"),
                 "target_tag": point.get("tag"),
             },
+            settle_timeout=settle_timeout,
         )
 
-    def dialog(self, action: str = "accept", text: str | None = None, full: bool = False) -> dict[str, Any]:
+    def dialog(
+        self,
+        action: str = "accept",
+        text: str | None = None,
+        full: bool = False,
+        settle_timeout: float | None = None,
+    ) -> dict[str, Any]:
         if action not in ("accept", "dismiss"):
             raise ToolError(
                 "invalid_argument", f"未知对话框动作：{action}", hint="accept / dismiss"
             )
-        if not self.backend.has_dialog():
+        wait_dialog = getattr(self.backend, "wait_dialog", None)
+        info = wait_dialog(1.5) if callable(wait_dialog) else None
+        if info is None and not self.backend.has_dialog():
+            cached = self.backend.dialog_info()
+            if cached:
+                raise ToolError(
+                    "dialog_lost",
+                    "对话框已自动关闭，无法再执行 accept/dismiss",
+                    hint="dialog 可能被浏览器或前一个命令自动处理；重新触发动作并立即处理",
+                    details={"dialog": cached},
+                )
             raise ToolError(
                 "dialog_not_open",
                 "当前页面没有待处理的对话框",
@@ -585,7 +702,29 @@ class ActionRunner:
             None,
             full,
             extra={"dialog_action": action, "dialog": info},
+            settle_timeout=settle_timeout,
         )
+
+    def download(self, ref: str, timeout: float = 30.0) -> dict[str, Any]:
+        ref = normalize_ref(ref)
+        try:
+            timeout_value = float(timeout)
+        except (TypeError, ValueError) as exc:
+            raise ToolError("invalid_argument", "timeout 必须是数字") from exc
+        if timeout_value < 1 or timeout_value > 300:
+            raise ToolError("invalid_argument", "timeout 必须在 1..300 秒之间")
+        self._assert_doc()
+        started = time.monotonic()
+        baseline = self.backend.download_baseline()
+        self._run(ref, "click", lambda: self.backend.click_ref(ref))
+        files = self.backend.wait_for_new_downloads(baseline, timeout_value)
+        return {
+            "ref": ref,
+            "files": files,
+            "count": len(files),
+            "download_dir": self.backend.download_dir,
+            "elapsed_ms": round((time.monotonic() - started) * 1000, 1),
+        }
 
     def _assert_doc(self) -> None:
         current = self.backend.doc_id()
@@ -621,14 +760,55 @@ class ActionRunner:
             time.sleep(0.05)
         return probe
 
-    def _run(self, ref: str, mode: str, operation) -> None:
+    def _dialog_action(self, ref: str | None, action_performed: bool) -> None:
+        wait_dialog = getattr(self.backend, "wait_dialog", None)
+        auto = str(getattr(self.actor, "auto_dialog", "off") or "off")
+        info = None
+        if callable(wait_dialog):
+            info = wait_dialog(0.8 if auto in ("accept", "dismiss") else 0.0)
+        elif self.backend.has_dialog():
+            info = self.backend.dialog_info()
+        if not info and not self.backend.has_dialog():
+            return
+        info = info or self.backend.dialog_info() or {}
+        if auto in ("accept", "dismiss"):
+            handled = self.backend.handle_dialog(auto)
+            self._dialog_auto = {
+                "dialog_action": auto,
+                "dialog": handled or info,
+                "auto": True,
+            }
+            return
+        raise ToolError(
+            "dialog_open",
+            "动作触发了原生对话框",
+            hint="先用 dialog 工具 accept/dismiss 处理对话框，或开启 auto_dialog",
+            details={
+                "ref": ref,
+                "action_performed": action_performed,
+                "dialog": info,
+            },
+        )
+
+    def _run(self, ref: str, mode: str, operation) -> Any:
         self._assert_doc()
         if self.backend.has_dialog():
-            raise ToolError(
-                "dialog_open",
-                "页面上有未处理的对话框",
-                hint="先用 dialog 工具 accept/dismiss 处理对话框",
-            )
+            info = self.backend.dialog_info() or {}
+            auto = str(getattr(self.actor, "auto_dialog", "off") or "off")
+            if auto in ("accept", "dismiss"):
+                handled = self.backend.handle_dialog(auto)
+                self._dialog_auto = {
+                    "dialog_action": auto,
+                    "dialog": handled or info,
+                    "auto": True,
+                }
+            else:
+                raise ToolError(
+                    "dialog_open",
+                    "页面上有未处理的对话框",
+                    hint="先用 dialog 工具 accept/dismiss 处理对话框",
+                    details={"ref": ref, "dialog": info},
+                )
         for attempt in range(RETRY_ATTEMPTS):
             try:
                 data = self.backend.scroll_ref_into_view(ref)
@@ -641,16 +821,10 @@ class ActionRunner:
                     )
                 probe = self._wait_stable(ref)
                 probe["ref"] = ref
-                check_actionability(probe, mode)
-                operation()
-                if self.backend.has_dialog():
-                    raise ToolError(
-                        "dialog_open",
-                        "动作触发了原生对话框",
-                        hint="先用 dialog 工具 accept/dismiss 处理对话框",
-                        details={"ref": ref, "action_performed": True},
-                    )
-                return
+                check_actionability(probe, mode, allow_covered=(mode == "click"))
+                result = operation()
+                self._dialog_action(ref, True)
+                return result
             except ToolError as exc:
                 if exc.code == "stale_ref" and exc.details.get("expected_doc_id"):
                     raise
@@ -658,8 +832,19 @@ class ActionRunner:
                     raise
                 time.sleep(RETRY_DELAY * (attempt + 1))
 
-    def _settle(self) -> dict[str, Any]:
-        result = self.backend.settle(self.settings.settle_timeout)
+    def _settle(self, timeout: float | None = None) -> dict[str, Any]:
+        if timeout is None:
+            timeout_value = self.settings.settle_timeout
+        else:
+            try:
+                timeout_value = float(timeout)
+            except (TypeError, ValueError) as exc:
+                raise ToolError("invalid_argument", "settle_timeout 必须是数字") from exc
+            if timeout_value < 0.1 or timeout_value > 120.0:
+                raise ToolError(
+                    "invalid_argument", "settle_timeout 必须在 0.1..120 秒之间"
+                )
+        result = self.backend.settle(timeout_value)
         if result.get("reason") == "context_destroyed":
             self.backend.wait_document_ready(min(10.0, self.settings.page_load_timeout))
         return result
@@ -677,15 +862,11 @@ class ActionRunner:
         ref: str | None,
         full: bool,
         extra: dict[str, Any] | None = None,
+        settle_timeout: float | None = None,
     ) -> dict[str, Any]:
-        settle = self._settle()
-        if self.backend.has_dialog():
-            raise ToolError(
-                "dialog_open",
-                "动作后页面弹出了原生对话框",
-                hint="先用 dialog 工具 accept/dismiss 处理对话框",
-                details={"ref": ref, "action_performed": True},
-            )
+        self._dialog_action(ref, False)
+        settle = self._settle(settle_timeout)
+        self._dialog_action(ref, False)
         try:
             raw = self._capture()
         except ToolError:
@@ -703,6 +884,9 @@ class ActionRunner:
         }
         if ref:
             payload["ref"] = ref
+        if self._dialog_auto:
+            payload.update(self._dialog_auto)
+            self._dialog_auto = None
         if extra:
             payload.update(extra)
         navigated = bool(old_doc) and raw.get("doc_id") != old_doc

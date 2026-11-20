@@ -7,12 +7,12 @@
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue)
 ![MCP](https://img.shields.io/badge/MCP-streamable%20HTTP-7c3aed)
 ![Browser](https://img.shields.io/badge/browser-SeleniumBase%204.56-43b02a)
-![Status](https://img.shields.io/badge/status-M2-yellow)
+![Status](https://img.shields.io/badge/status-M3--partial-yellow)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 selsnap 把 SeleniumBase 浏览器自动化包装成 MCP 服务。agent 不需要读原始 HTML 或截图，而是拿到一份裁剪后的**语义文本快照**：每个可交互元素带稳定 `ref`，页面带 `doc_id`，导航后自动返回快照。
 
-> 状态：**M2 已可用**（导航 + 快照 + 动作 + 团队共享/审计/鉴权 + 截图）。上传下载、iframe 完善与 CAPTCHA 实测在路线图中，暂不适合生产环境。
+> 状态：**M3 进行中（dev tools 第三批）**：渲染等待、元素信息、selector/text 查询、条件等待、截图增强、console/network 日志、受控 js_eval、history/viewport、profile、extract、上传下载、tabs、cookies、wait_for_response、PDF 已可用；DOM 兜底快照、受控表单 fill/form_state、导航 partial、CDP 响应体采集、auto_dialog 已加入；iframe/shadow 完善、CAPTCHA、超时重启与 MCP resources 仍在路线图中，暂不适合生产环境。
 
 ## 为什么是 selsnap
 
@@ -20,12 +20,15 @@ selsnap 把 SeleniumBase 浏览器自动化包装成 MCP 服务。agent 不需�
 - **可操作**：元素带稳定引用 `[e12]`，同一文档内跨快照复用；ref 编号按会话跨文档单调递增，导航后旧 ref 不会误命中新元素。
 - **动作自带观测**：`click` / `type` / `select` / `press` / `hover` / `scroll` 会等待页面稳定（settle），默认只返回变更行与新 ref，变化过大或导航时自动返回完整快照。
 - **团队可控**：会话默认私有；owner 可 `read` / `write` / `revoke` 共享并设置 TTL；Bearer token 映射到 agent 身份；JSONL 审计记录身份、owner、工具与耗时。
-- **视觉辅助**：视口 / 整页 / 元素截图，可叠加 ref 标注气泡，PNG 以 MCP image content 返回。
+- **AI 调试友好**：`navigate`/`screenshot` 默认等待首屏渲染；`element_info` 查 rect/computed style/祖先链；`query` 支持 CSS/XPath 并返回临时 ref；`wait_for` 支持 text/selector/ref/url/network_quiet；截图支持 clip/JPEG/hash。
+- **前端调试闭环**：`console_logs` / `network_logs` 缓冲浏览器日志与请求；`js_eval` 受控执行只读表达式；`reload` / `back` / `forward` / `viewport` 补齐导航与尺寸调试。
+- **资料抓取/文件流**：`extract` 直接提取正文/表格 JSON/链接；`download`/`upload` 处理文件；`tabs` 接管弹窗；`cookies` 导入导出；`wait_for_response` 等接口；`print_to_pdf` 存档。
+- **视觉辅助**：视口 / 整页 / 元素截图，可叠加 ref 标注气泡，PNG/JPEG 以 MCP image content 返回。
 - **面向团队**：单进程 Streamable HTTP 服务，命名会话可按名字重连，浏览器池默认上限 4。
 - **需要时更隐蔽**：`standard` / `uc` / `cdp` 三种后端；挑战页检测 + `session_escalate` 手动/自动升级，profile 保留登录态。
 - **Selenium 生态**：基于 SeleniumBase，可以继续复用现有 Selenium 资产与浏览器管理能力。
 
-## 已实现（M2）
+## 已实现（M2 + M3 dev tools）
 
 - Streamable HTTP MCP 服务（`mcp` 2.3）+ Bearer 鉴权中间件（token → agent，401 覆盖 POST/GET/DELETE）
 - 命名会话 + 每会话 actor 线程串行执行 + 浏览器池上限 4
@@ -34,17 +37,37 @@ selsnap 把 SeleniumBase 浏览器自动化包装成 MCP 服务。agent 不需�
 - 三种浏览器后端：`standard`、`uc`、`cdp`；每会话独立持久 profile
 - `navigate` 自动返回页面快照 + 挑战检测；`auto_escalate` 可自动升级模式
 - 语义快照：稳定 ref、`doc_id`、节点/字符预算、可见性与 `aria-hidden` 过滤、开放 Shadow DOM 遍历、iframe 占位
-- 动作管线：`click` / `type` / `select` / `press` / `hover` / `scroll` / `click_at`
+- DOM 兜底快照：`snapshot(mode="auto"|"semantic"|"dom")`；`auto` 在语义节点为 0 时自动回退到 DOM，收集按钮/链接/输入框/`[role]`/`[tabindex]`/`[contenteditable]`/`cursor:pointer`/`onclick` 与文本块，并返回 `mode`、`interactive_count`
+- 受控表单：`fill` 用原生 setter 赋值并派发 `input`/`change`，适配 React/Vue value tracker；返回写入值（密码脱敏）、`validation_message` 与表单错误；`form_state` 返回全部字段值/有效性/错误
+- 动作管线：`click` / `type` / `fill` / `select` / `press` / `hover` / `scroll` / `click_at`
+  - `click` 原生点击失败/被遮挡时自动回退到 JS `element.click()`（仍会先做 ref/文档校验）
   - ref 失效检测（`stale_ref` 自动附最新快照）
   - 滚动到视口、跨帧稳定、可见/启用/遮挡检查
   - Stale / 遮挡类错误自动重试 2 次
   - settle：MutationObserver 静默 300ms + readyState + 网络静默 500ms，封顶超时
   - 动作后按 ref 对比快照，返回 `added` / `removed` / `updated` 变更行；导航或变化超过 50% 时返回完整快照
-- `dialog`：处理原生 alert/confirm/prompt（standard/uc 原生 API，CDP 通过 `Page.handleJavaScriptDialog`）
-- `screenshot`：视口 / 整页 / 元素，Pillow 叠加 ref 标注，产物写入 artifact 目录
+- `dialog`：处理原生 alert/confirm/prompt（standard/uc 原生 API，CDP 通过 `Page.handleJavaScriptDialog`）；动作触发对话框时返回 type/message，`session_open(auto_dialog="accept"|"dismiss"|"off")` 可选自动处理，默认 off
+- `screenshot`：视口 / 整页 / 元素 / clip，Pillow 叠加 ref 标注，PNG/JPEG、sha256、产物写入 artifact 目录
+- 渲染等待：`navigate`/`screenshot` 支持 `wait_until`（load / domcontentloaded / networkidle / render / none）、`settle_timeout`、`min_nodes`；render 对空壳 SPA 有 1.5s 渲染宽限；`navigate` 页面加载超时返回 `ok: true, partial: true` + 当前快照，不再硬失败
+- `element_info`：rect（视口/文档）、computed style、祖先链、遮挡、祖先 z-index
+- `query`：CSS/XPath 查询，登记临时 ref + rect/text，可直接用于动作；支持 `prefer="interactive"`、`visible_only`、`exact`；text 查询同时匹配 innerText/aria-label/关联 label/placeholder/name
+- `wait_for`：text / selector / ref / url / network_quiet，条件之间为 AND
+- 空快照诊断：返回 `diagnostics.empty/reason/hint`，区分 no_dom / all_hidden / no_meaningful_nodes / render_budget；`no_meaningful_nodes` 会提示 `snapshot(mode="dom")`，首次为空时自动等待一次并重采
+- `extract`：text/table/links；表格转 headers+rows JSON，链接返回绝对 href；支持 selector 与 `text=` 定位
+- `download` / `upload`：会话下载目录，点击后等待完成并返回路径；上传限制在 `--upload-root`
+- `tabs`：list/new/switch/close，可接管 target=_blank 弹窗；切换/新建会重置旧 ref
+- `cookies`：list/export/import/clear；导出写入 artifact，导入支持文件或内联数组；审计脱敏 value
+- `wait_for_response`：URL 包含/正则 + method/status 过滤；支持 `include_body` / `include_headers`；`print_to_pdf`：返回 PDF 路径/hash
+- text 定位：`query` / `element_info` / `wait_for` 支持 `kind=text` 或 `text=资料范围`（去空白、大小写不敏感，排除 script/style）
+- `console_logs`：standard/uc 走 browser+performance 日志，CDP 走 Runtime/Log 事件；支持 level/text/limit/clear
+- `network_logs`：method/url/status/ms/mime/error；4xx/5xx 可附带脱敏/截断的响应体与响应头（响应体仅 CDP 模式采集），支持 URL 过滤、limit、clear
+- `js_eval`：默认 `readonly`，可配 `off|readonly|full`；JSON 序列化、大小上限、脚本超时；readonly 做静态写操作拦截（非安全边界）
+- 导航：`reload` / `back` / `forward` 返回快照与 challenge；`viewport(width,height)` 返回实际 innerWidth/innerHeight
+- profile：`session_open(profile="xxx")` 串行复用登录态；同 profile 不允许并发，owner 文件限制跨 agent 复用；Chrome `--restore-last-session` 保留 session cookie/localStorage，服务重启后重开同 profile 可恢复登录
 - `session_escalate`：standard → uc → cdp，同 profile 重启并恢复 URL
 - 空闲挂起（默认 2h）：释放浏览器与池许可，下次访问自动恢复；启动时清理孤儿 Chrome/chromedriver
-- `page_info`：URL、标题、`doc_id`、`readyState`、挑战检测
+- `page_info`：URL、标题、`doc_id`、`readyState`、`visible_text_len`、`interactive_count`、挑战检测
+- `health` / `version`：启动自检与版本查询
 - URL 策略：仅允许 http/https
 - 结构化错误返回（`ok: false` + `error.code/message/hint`）
 
@@ -52,24 +75,45 @@ selsnap 把 SeleniumBase 浏览器自动化包装成 MCP 服务。agent 不需�
 
 | 工具 | 说明 |
 |---|---|
-| `session_open(name, mode="standard", headless=None, auto_escalate=False)` | 打开或复用会话；`mode` 为 `standard` / `uc` / `cdp` |
+| `session_open(name, mode="standard", headless=None, auto_escalate=False, profile=None, auto_dialog="off")` | 打开或复用会话；`mode` 为 `standard` / `uc` / `cdp`；`auto_dialog` 为 off / accept / dismiss |
 | `session_attach(name)` | 附加到已存在的会话（挂起会话自动恢复） |
 | `session_list()` | 列出当前 agent 可见的会话 |
 | `session_close(name)` | 关闭会话并释放浏览器（仅 owner） |
 | `session_share(name, agent, mode="read", ttl=None)` | 共享会话：read / write / revoke，可带 TTL |
 | `session_escalate(session, mode=None)` | 升级浏览器模式并恢复当前 URL |
-| `navigate(session, url)` | 导航到 URL，加载完成后返回快照与挑战检测 |
-| `snapshot(session)` | 返回当前页面快照 |
-| `page_info(session)` | URL、标题、`doc_id`、`readyState` 与挑战检测 |
-| `screenshot(session, ref=None, full_page=False, annotate=False)` | 返回 PNG 图像与元数据 |
-| `click(session, ref, button="left", count=1, full=False)` | 点击元素；支持右键与双击 |
+| `navigate(session, url, wait_until="render", settle_timeout=None, min_nodes=0)` | 导航并等待首屏渲染后返回快照；加载超时返回 `partial: true` + 当前状态 |
+| `reload(session, wait_until="render", …)` | 刷新并返回快照 |
+| `back(session, …)` / `forward(session, …)` | 浏览器历史前进/后退并返回快照 |
+| `viewport(session, width, height)` | 设置窗口尺寸并返回实际视口 |
+| `snapshot(session, wait_until="render", …, mode="auto", prefer=None)` | 返回快照；语义节点为空时自动 DOM 兜底，`prefer="interactive"` 优先可交互元素 |
+| `page_info(session)` | URL、标题、`doc_id`、`readyState`、可见文本长度、可交互数量与挑战检测 |
+| `element_info(session, ref=None, selector=None, kind="css")` | rect、computed style、祖先链、遮挡 |
+| `query(session, selector, kind="css", limit=20, prefer=None, visible_only=False, exact=False)` | CSS/XPath/text 查询并登记临时 ref；可优先可点击元素、只看可见、精确匹配 |
+| `wait_for(session, text=None, selector=None, ref=None, url=None, …)` | 等待条件成立（AND） |
+| `wait_for_response(session, url_contains=None, url_regex=None, …, include_body=True, include_headers=False)` | 等待匹配的网络响应；可返回 4xx/5xx 脱敏响应体/响应头 |
+| `extract(session, mode="text", selector=None, …)` | 提取正文/表格/链接 |
+| `download(session, ref, timeout=30)` | 点击触发下载并返回路径 |
+| `upload(session, ref, paths)` | 上传本地文件到 file input |
+| `tabs(session, action="list", index=None, url=None, window=False)` | 标签页管理 |
+| `cookies(session, action="list", path=None, cookies=None)` | cookie 导入导出 |
+| `print_to_pdf(session, landscape=False, …)` | 生成 PDF |
+| `console_logs(session, level=None, text_contains=None, limit=100, clear=False)` | 返回浏览器 console 日志 |
+| `network_logs(session, url_contains=None, limit=100, clear=False, include_body=True, include_headers=False)` | 返回网络请求概览；4xx/5xx 可带脱敏/截断响应体（CDP）与响应头 |
+| `js_eval(session, expression, await_promise=False, timeout=5, max_chars=8192)` | 受控执行 JS 表达式 |
+| `screenshot(session, ref=None, full_page=False, annotate=False, clip=None, format="png", …)` | 返回图像、hash 与元数据 |
+| `click(session, ref, button="left", count=1, full=False, settle_timeout=None)` | 点击元素；原生点击失败/被遮挡时自动 JS 兜底 |
 | `click_at(session, x, y, button="left", count=1, full=False)` | 按视口坐标点击 |
-| `type(session, ref, text, clear=True, submit=False, full=False)` | 输入文本；可清空、可回车提交 |
+| `type(session, ref, text, clear=True, submit=False, full=False)` | 输入文本；真实键盘序列，可清空、可回车提交 |
+| `fill(session, ref, value, verify=True, full=False)` | 受控表单填充：原生 setter + input/change，返回校验与错误文本 |
+| `form_state(session)` | 返回全部表单字段值/有效性/错误提示（密码脱敏） |
 | `select(session, ref, option, full=False)` | 选择原生下拉框选项 |
 | `press(session, keys, ref=None, full=False)` | 发送按键或组合键 |
 | `hover(session, ref, full=False)` | 悬停元素 |
 | `scroll(session, ref=None, dy=600, full=False)` | 滚动页面或将元素滚动到视口中央 |
-| `dialog(session, action="accept", text=None, full=False)` | 处理原生 alert/confirm/prompt |
+| `dialog(session, action="accept", text=None, full=False)` | 处理原生 alert/confirm/prompt；返回 type/message，支持 auto_dialog |
+| `health()` / `version()` | 启动自检 / 版本查询 |
+
+所有动作工具额外接受 `settle_timeout` 覆盖服务端 settle 超时。
 
 ## 快照长什么样
 
@@ -159,7 +203,7 @@ MCP 端点：`http://127.0.0.1:8765/mcp`
 1. `session_open(name="researcher", mode="standard")`
 2. `navigate(session="researcher", url="https://example.com")` → 返回快照与挑战检测
 3. `click(session="researcher", ref="e12")` → 返回 diff（无变化时 `changed: false`）
-4. `type(session="researcher", ref="e14", text="selsnap")` → 返回 diff
+4. `fill(session="researcher", ref="e14", value="selsnap")` → 受控表单填充并返回校验结果
 5. `screenshot(session="researcher", full_page=True, annotate=True)` → 返回 PNG + 元数据
 6. `snapshot(session="researcher")` → 重新观察完整页面
 7. `session_close(name="researcher")`
@@ -188,10 +232,15 @@ CLI 参数与环境变量（环境变量前缀 `SELSNAP_`）：
 | `--agent-name` | `SELSNAP_AGENT_NAME` | `local` | 单 token / 无鉴权时的 agent 名 |
 | `--audit` / `--no-audit` | `SELSNAP_AUDIT` | `true` | 是否写审计 JSONL |
 | `--audit-dir` | `SELSNAP_AUDIT_DIR` | `var/` | 审计目录，文件名 `audit-YYYY-MM-DD.jsonl` |
-| `--artifact-dir` | `SELSNAP_ARTIFACT_DIR` | `var/artifacts/` | 截图输出目录 |
+| `--artifact-dir` | `SELSNAP_ARTIFACT_DIR` | `var/artifacts/` | 截图/PDF/cookie 导出目录 |
+| `--download-dir` | `SELSNAP_DOWNLOAD_DIR` | `var/downloads/` | 下载根目录（按会话分目录） |
+| `--upload-root` | `SELSNAP_UPLOAD_ROOT` | `var/uploads/` | 上传文件与 cookie 导入白名单根目录 |
 | `--profile-root` | `SELSNAP_PROFILE_ROOT` | `var/profiles/` | 每会话 Chrome profile 根目录 |
 | `--idle-timeout` | `SELSNAP_IDLE_TIMEOUT` | `7200` | 空闲挂起秒数；0 表示禁用 |
 | `--idle-check-interval` | `SELSNAP_IDLE_CHECK_INTERVAL` | `60` | 空闲扫描间隔（秒） |
+| `--capture-logs` / `--no-capture-logs` | `SELSNAP_CAPTURE_LOGS` | `true` | 是否采集 console/network 日志 |
+| `--js-eval` | `SELSNAP_JS_EVAL` | `readonly` | off / readonly / full；readonly 仅静态拦截常见写操作 |
+| `--restore-session` / `--no-restore-session` | `SELSNAP_RESTORE_SESSION` | `true` | Chrome `--restore-last-session`，恢复 session cookie/localStorage |
 
 鉴权示例：
 
@@ -234,15 +283,25 @@ pytest
 python scripts/smoke_m0.py
 python scripts/smoke_m1.py
 python scripts/smoke_m2.py
+python scripts/smoke_m3.py
+python scripts/smoke_m4.py
+python scripts/smoke_m5.py
+python scripts/smoke_m6.py
 ```
 
 当前基线：
 
-- 单元测试 76 个，全部通过（快照/diff、动作、ACL、审计脱敏、身份映射、challenge、截图标注、挂起恢复）
+- 单元测试 133 个，全部通过（快照/diff、动作、ACL、审计脱敏、身份映射、challenge、截图标注、挂起恢复、dev tools、日志、js_eval、profile、text 定位、extract/cookies/wait_for_response）
 - smoke M0 端到端 8 项检查（standard + cdp），全部通过
 - smoke M1 端到端 16 项检查（standard + uc + cdp 的动作、导航后 diff 与 stale_ref），全部通过
 - smoke M2 端到端 20 项检查（双 agent share/ACL/TTL、401、审计、截图、click_at、dialog、escalate、auto_escalate、空闲挂起恢复）
+- smoke M3 端到端 20 项检查（延迟渲染等待、首屏截图、clip/JPEG/hash、element_info、query CSS/XPath、wait_for、空快照诊断、CDP 兼容）
+- smoke M4 端到端 16 项检查（console/network、js_eval readonly、viewport、reload/back/forward、profile 复用与隔离、CDP 日志）
+- smoke M5 端到端 6 项检查（空 snapshot 自动等待、text= 定位、js_eval 默认 readonly、服务重启后 profile 登录态）
+- smoke M6 端到端 14 项检查（extract text/table/links、download/upload、tabs 弹窗接管、cookies、wait_for_response、PDF、cookie 审计脱敏）
 - 三后端快照、动作、截图与对话框在 Chrome for Testing 156 上验证
+
+版本号唯一来源是 `src/selsnap/__init__.py` 的 `__version__`；改动版本后需重跑 `pip install -e . --no-deps` 刷新 editable 元数据。
 
 实现说明与 spike 结论见 [`docs/spike-report-2026-10-30.md`](docs/spike-report-2026-10-30.md)。
 
@@ -253,10 +312,15 @@ python scripts/smoke_m2.py
 | M0 | ✅ 已完成 | HTTP 服务、会话 actor、`navigate` / `snapshot`、稳定 ref |
 | M1 | ✅ 已完成 | `click` / `type` / `select` / `press` / `hover` / `scroll`、settle、遮挡检测、stale 重试、动作后 diff |
 | M2 | ✅ 已完成 | share/ACL/TTL、审计 JSONL、Bearer 鉴权、截图与 ref 标注、`click_at`、dialog、模式升级、空闲挂起、孤儿清理 |
-| M3 | 下一步 | iframe / Shadow DOM 完善、上传下载、secret 注入、CAPTCHA best-effort、超时重启 |
+| M3 | 进行中 | ✅ dev tools 三批（渲染等待/element_info/query/wait_for/截图/空快照诊断；console/network/js_eval/history/viewport/profile；extract/upload/download/tabs/cookies/wait_for_response/PDF）；下一步 iframe/shadow、secret、CAPTCHA、超时重启、MCP resources |
 
 ## 已知限制
 
+- `wait_until=domcontentloaded` 受当前 `pageLoadStrategy=normal` 限制，只能 best-effort
+- `js_eval` readonly 只是静态黑名单，不是安全边界；不可信页面建议 `--js-eval off`
+- `console_logs` 在 standard/uc 下带 “URL 行号「文本」” 前缀；`network_logs` 只返回已收到响应的请求
+- profile 跨 agent 复用需删除 `var/profiles/<profile>.owner`；服务重启后会话对象不保留，需用同 name/profile 重新 `session_open`
+- render 的自动渲染宽限最多 1.5s；更慢的 SPA 仍需 `wait_for` 显式等待
 - 动作后 diff 按 ref 对比；不支持跨文档 diff（导航时直接返回完整快照）
 - 部分站点有多个并发弹窗；`dialog` 一次处理一个，需要连续调用
 - 共享写权限不做强锁，多个 agent 同时写同一会话需自行协调

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -22,7 +23,13 @@ from .actions import (
 )
 from .config import MODE_ORDER
 from .errors import ToolError
-from .snapshot import SNAPSHOT_JS, render_snapshot
+from .logs import LogCollector, remote_text
+from .snapshot import (
+    count_interactive_nodes,
+    render_snapshot,
+    snapshot_js,
+    validate_snapshot_mode,
+)
 
 CHALLENGE_JS = r"""
 (() => {
@@ -95,6 +102,27 @@ REF_RECTS_JS = r"""
     scroll_width: Math.max(root ? root.scrollWidth : 0, body ? body.scrollWidth : 0),
     scroll_height: Math.max(root ? root.scrollHeight : 0, body ? body.scrollHeight : 0),
     device_pixel_ratio: window.devicePixelRatio || 1
+  };
+})()
+"""
+
+PAGE_STATE_JS = r"""
+(() => {
+  const root = document.documentElement;
+  const body = document.body;
+  const resources = (() => {
+    try { return performance.getEntriesByType("resource").length; } catch (error) { return 0; }
+  })();
+  return {
+    ready: document.readyState,
+    url: location.href,
+    doc_id: root ? (root.getAttribute("data-mcp-doc") || null) : null,
+    node_count: body ? body.querySelectorAll("*").length : 0,
+    text_len: body ? (body.innerText || "").trim().length : 0,
+    meaningful_count: body ? body.querySelectorAll(
+      'a[href],button,input,textarea,select,[role],h1,h2,h3,h4,h5,h6,img,canvas,iframe,summary,details,[contenteditable="true"]'
+    ).length : 0,
+    resource_count: resources
   };
 })()
 """
@@ -172,6 +200,301 @@ def _selenium_keys() -> dict[str, Any]:
     return SELENIUM_KEYS
 
 
+def decode_response_body(body: Any, base64_encoded: bool = False) -> str:
+    text = "" if body is None else str(body)
+    if not base64_encoded:
+        return text
+    try:
+        raw = base64.b64decode(text)
+    except Exception:
+        return text
+    try:
+        return raw.decode("utf-8", "replace")
+    except Exception:
+        return text
+
+
+CLICK_JS = r"""
+(() => {
+  const REF = __REF_JSON__;
+  const BUTTON = __BUTTON_JSON__;
+  const COUNT = __COUNT_JSON__;
+  const el = Array.prototype.find.call(
+    document.querySelectorAll("[data-mcp-ref]"),
+    (node) => node.getAttribute("data-mcp-ref") === REF
+  );
+  if (!el) return {clicked: false, reason: "not_found"};
+  try {
+    const rect = el.getBoundingClientRect();
+    const vw = window.innerWidth || 0;
+    const vh = window.innerHeight || 0;
+    if (rect.width <= 0 || rect.height <= 0) {
+      return {clicked: false, reason: "not_visible"};
+    }
+    if (rect.top < 0 || rect.left < 0 || rect.bottom > vh || rect.right > vw) {
+      el.scrollIntoView({block: "center", inline: "center"});
+    }
+  } catch (error) {
+    try { el.scrollIntoView({block: "center", inline: "center"}); } catch (err) {}
+  }
+  if (el.disabled) return {clicked: false, reason: "disabled"};
+  try { el.focus({preventScroll: true}); } catch (error) {}
+  const fire = (type, detail, buttons) => {
+    const event = new MouseEvent(type, {
+      bubbles: true,
+      cancelable: true,
+      view: window,
+      button: BUTTON === "right" ? 2 : 0,
+      buttons: buttons,
+      detail: detail
+    });
+    return el.dispatchEvent(event);
+  };
+  try {
+    if (BUTTON === "right") {
+      fire("mousedown", 1, 2);
+      fire("mouseup", 1, 0);
+      fire("contextmenu", 1, 2);
+      return {clicked: true, reason: null};
+    }
+    if (COUNT >= 2) {
+      fire("mousedown", 1, 1);
+      fire("mouseup", 1, 0);
+      fire("click", 1, 0);
+      fire("mousedown", 2, 1);
+      fire("mouseup", 2, 0);
+      fire("click", 2, 0);
+      fire("dblclick", 2, 0);
+      return {clicked: true, reason: null};
+    }
+    try {
+      el.click();
+      return {clicked: true, reason: null};
+    } catch (error) {
+      fire("mousedown", 1, 1);
+      fire("mouseup", 1, 0);
+      fire("click", 1, 0);
+      return {clicked: true, reason: null};
+    }
+  } catch (error) {
+    return {clicked: false, reason: String((error && error.message) || error)};
+  }
+})()
+"""
+
+FORM_HELPERS_JS = r"""
+  const mcpVisible = (node) => {
+    if (!node) return false;
+    try {
+      const style = window.getComputedStyle(node);
+      if (!style || style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse") return false;
+    } catch (error) {}
+    try {
+      const rect = node.getBoundingClientRect();
+      if (rect.width <= 0 && rect.height <= 0) return false;
+    } catch (error) {}
+    return true;
+  };
+  const mcpText = (node) => {
+    if (!node) return "";
+    const raw = node.innerText != null ? node.innerText : node.textContent;
+    return String(raw || "").replace(/\s+/g, " ").trim();
+  };
+  const mcpLabel = (el) => {
+    try {
+      const aria = el.getAttribute("aria-label");
+      if (aria && aria.trim()) return aria.trim().slice(0, 120);
+      const ids = (el.getAttribute("aria-labelledby") || "").split(/\s+/).filter(Boolean);
+      if (ids.length) {
+        const parts = [];
+        for (const id of ids) {
+          const node = document.getElementById(id);
+          if (node) {
+            const text = mcpText(node);
+            if (text) parts.push(text);
+          }
+        }
+        if (parts.length) return parts.join(" ").slice(0, 120);
+      }
+      const placeholder = el.getAttribute("placeholder");
+      if (placeholder && placeholder.trim()) return placeholder.trim().slice(0, 120);
+      const labels = el.labels;
+      if (labels && labels.length) {
+        const text = mcpText(labels[0]);
+        if (text) return text.slice(0, 120);
+      }
+      const closest = el.closest ? el.closest("label") : null;
+      if (closest) {
+        const text = mcpText(closest);
+        if (text) return text.slice(0, 120);
+      }
+    } catch (error) {}
+    return "";
+  };
+  const mcpError = (el) => {
+    const texts = [];
+    const push = (node) => {
+      if (!node || node === el || !mcpVisible(node)) return;
+      const text = mcpText(node);
+      if (text && texts.indexOf(text) === -1) texts.push(text);
+    };
+    try {
+      const ids = (el.getAttribute("aria-describedby") || "").split(/\s+/).filter(Boolean);
+      for (const id of ids) push(document.getElementById(id));
+    } catch (error) {}
+    let scope = null;
+    try { scope = el.closest("form"); } catch (error) {}
+    if (!scope) scope = document;
+    const selectors = ['[role="alert"]', '[aria-invalid="true"]', ".error", ".invalid-feedback", ".form-error"];
+    for (const selector of selectors) {
+      try {
+        const nodes = scope.querySelectorAll(selector);
+        for (const node of nodes) push(node);
+      } catch (error) {}
+    }
+    return texts.join(" | ").slice(0, 240);
+  };
+"""
+
+FILL_JS = r"""
+(() => {
+  __FORM_HELPERS__
+  const REF = __REF_JSON__;
+  const VALUE = __VALUE_JSON__;
+  const CLEAR = __CLEAR_JSON__;
+  const root = document.documentElement;
+  const docId = root ? (root.getAttribute("data-mcp-doc") || null) : null;
+  const el = Array.prototype.find.call(
+    document.querySelectorAll("[data-mcp-ref]"),
+    (node) => node.getAttribute("data-mcp-ref") === REF
+  );
+  if (!el) return {found: false, editable: false, reason: "not_found", doc_id: docId};
+  const tag = (el.tagName || "").toLowerCase();
+  const isInput = el instanceof HTMLInputElement;
+  const isTextarea = el instanceof HTMLTextAreaElement;
+  const editable = isInput || isTextarea || el.isContentEditable === true;
+  const type = String(
+    el.getAttribute("type") ||
+    (isTextarea ? "textarea" : (tag === "select" ? "select" : (el.isContentEditable === true ? "contenteditable" : tag)))
+  ).toLowerCase();
+  if (!editable) {
+    return {found: true, editable: false, reason: "not_editable", tag: tag, type: type, doc_id: docId};
+  }
+  try { el.focus(); } catch (error) {}
+  const raw = VALUE == null ? "" : String(VALUE);
+  let expected = raw;
+  try {
+    if (isInput || isTextarea) {
+      const proto = isInput ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+      const descriptor = Object.getOwnPropertyDescriptor(proto, "value");
+      const setter = descriptor && descriptor.set;
+      const current = String(el.value == null ? "" : el.value);
+      expected = CLEAR === false ? current + raw : raw;
+      if (setter) setter.call(el, expected); else el.value = expected;
+      el.dispatchEvent(new Event("input", {bubbles: true}));
+      el.dispatchEvent(new Event("change", {bubbles: true}));
+    } else {
+      const current = String(el.textContent == null ? "" : el.textContent);
+      expected = CLEAR === false ? current + raw : raw;
+      el.textContent = expected;
+      el.dispatchEvent(new Event("input", {bubbles: true}));
+    }
+  } catch (error) {
+    return {
+      found: true,
+      editable: true,
+      reason: String((error && error.message) || error),
+      tag: tag,
+      type: type,
+      doc_id: docId
+    };
+  }
+  const current = isInput || isTextarea
+    ? String(el.value == null ? "" : el.value)
+    : String(el.textContent == null ? "" : el.textContent);
+  return {
+    found: true,
+    editable: true,
+    reason: null,
+    tag: tag,
+    type: type,
+    value: current,
+    verified: current === expected,
+    validation_message: el.validationMessage ? String(el.validationMessage).slice(0, 240) : "",
+    form_error: mcpError(el),
+    doc_id: docId
+  };
+})()
+"""
+
+FORM_STATE_JS = r"""
+(() => {
+  __FORM_HELPERS__
+  const root = document.documentElement;
+  const fields = [];
+  const errors = [];
+  const nodes = document.querySelectorAll('input,select,textarea,[contenteditable]:not([contenteditable="false"])');
+  for (const el of nodes) {
+    if (fields.length >= 100) break;
+    const tag = (el.tagName || "").toLowerCase();
+    const type = String(
+      el.getAttribute("type") ||
+      (tag === "textarea" ? "textarea" : (tag === "select" ? "select" : (el.isContentEditable === true ? "contenteditable" : tag)))
+    ).toLowerCase();
+    if (tag === "input" && (type === "hidden" || type === "file")) continue;
+    if (!mcpVisible(el)) continue;
+    const ref = el.getAttribute("data-mcp-ref");
+    const label = mcpLabel(el);
+    const error = mcpError(el);
+    let value = "";
+    let checked = null;
+    if (el instanceof HTMLInputElement) {
+      checked = !!el.checked;
+      if (type === "password") value = "•••";
+      else if (type === "checkbox" || type === "radio") value = el.checked ? String(el.value || "on") : "";
+      else value = String(el.value == null ? "" : el.value);
+    } else if (el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) {
+      value = String(el.value == null ? "" : el.value);
+    } else {
+      value = mcpText(el);
+    }
+    let valid = true;
+    let validationMessage = "";
+    try {
+      if (typeof el.checkValidity === "function") {
+        valid = !!el.checkValidity();
+        validationMessage = String(el.validationMessage || "");
+      }
+    } catch (error) {}
+    const field = {
+      ref: ref,
+      tag: tag,
+      type: type,
+      name: String(el.getAttribute("name") || ""),
+      label: label,
+      value: value.slice(0, 200),
+      checked: checked,
+      disabled: !!el.disabled || el.getAttribute("aria-disabled") === "true",
+      required: !!el.required || el.getAttribute("aria-required") === "true",
+      valid: valid,
+      validation_message: validationMessage.slice(0, 240),
+      aria_invalid: el.getAttribute("aria-invalid") === "true",
+      error: error
+    };
+    fields.push(field);
+    if (error) errors.push({ref: ref, name: field.name, label: label, error: error});
+  }
+  return {
+    doc_id: root ? (root.getAttribute("data-mcp-doc") || null) : null,
+    url: location.href,
+    count: fields.length,
+    fields: fields,
+    errors: errors
+  };
+})()
+"""
+
+
 class BrowserBackend:
     def __init__(
         self,
@@ -180,17 +503,29 @@ class BrowserBackend:
         headless: bool,
         page_load_timeout: float = 30.0,
         profile_dir: str = "",
+        download_dir: str = "",
+        capture_logs: bool = True,
+        restore_session: bool = True,
+        auto_dialog: str = "off",
     ) -> None:
         self.mode = mode
         self.browser_path = browser_path
         self.headless = headless
         self.page_load_timeout = page_load_timeout
         self.profile_dir = profile_dir
+        self.download_dir = download_dir
+        self._downloads_enabled = False
+        self.capture_logs = bool(capture_logs)
+        self.restore_session = bool(restore_session)
+        self.auto_dialog = str(auto_dialog or "off")
+        self.logs = LogCollector() if self.capture_logs else None
         self.browser_version = ""
         self._driver = None
         self._cdp = None
         self._dialog_open = False
         self._dialog_info: dict[str, Any] | None = None
+        self._logs_unavailable = False
+        self._cdp_tasks: set[Any] = set()
 
     def open(self) -> str:
         if self.browser_path and not Path(self.browser_path).exists():
@@ -209,6 +544,7 @@ class BrowserBackend:
                     details={"error": str(exc)},
                 ) from exc
         try:
+            proxy = os.environ.get("SELSNAP_PROXY", "").strip()
             if self.mode == "cdp":
                 from seleniumbase import sb_cdp
 
@@ -217,8 +553,18 @@ class BrowserBackend:
                     kwargs["browser_executable_path"] = self.browser_path
                 if self.profile_dir:
                     kwargs["user_data_dir"] = self.profile_dir
+                browser_args: list[str] = []
+                if self.restore_session:
+                    browser_args.append("--restore-last-session")
+                if proxy:
+                    browser_args.append(f"--proxy-server={proxy}")
+                if browser_args:
+                    kwargs["browser_args"] = browser_args
                 self._cdp = sb_cdp.Chrome(**kwargs)
                 self._install_cdp_dialog_handlers()
+                if self.capture_logs:
+                    self._install_cdp_log_handlers()
+                self._configure_downloads()
                 self.browser_version = self._cdp_version()
             else:
                 from seleniumbase import Driver
@@ -228,9 +574,20 @@ class BrowserBackend:
                     kwargs["binary_location"] = self.browser_path
                 if self.profile_dir:
                     kwargs["user_data_dir"] = self.profile_dir
+                chromium_args: list[str] = []
+                if self.restore_session:
+                    chromium_args.append("--restore-last-session")
+                if proxy:
+                    chromium_args.append(f"--proxy-server={proxy}")
+                if chromium_args:
+                    kwargs["chromium_arg"] = ",".join(chromium_args)
+                if self.capture_logs:
+                    kwargs["log_cdp_events"] = True
                 if self.mode == "uc":
                     kwargs["uc"] = True
                 self._driver = Driver(**kwargs)
+                self._close_extra_windows()
+                self._configure_downloads()
                 if self.page_load_timeout:
                     try:
                         self._driver.set_page_load_timeout(self.page_load_timeout)
@@ -253,6 +610,140 @@ class BrowserBackend:
             ) from exc
         return self.browser_version
 
+    def _configure_downloads(self) -> None:
+        if not self.download_dir:
+            return
+        try:
+            Path(self.download_dir).mkdir(parents=True, exist_ok=True)
+        except OSError:
+            self._downloads_enabled = False
+            return
+        try:
+            if self._cdp is not None:
+                from mycdp import browser as cdp_browser
+
+                self._cdp.loop.run_until_complete(
+                    self._cdp.page.send(
+                        cdp_browser.set_download_behavior(
+                            behavior="allow",
+                            download_path=self.download_dir,
+                            events_enabled=True,
+                        )
+                    )
+                )
+            else:
+                try:
+                    self._driver.execute_cdp_cmd(
+                        "Browser.setDownloadBehavior",
+                        {
+                            "behavior": "allow",
+                            "downloadPath": self.download_dir,
+                            "eventsEnabled": True,
+                        },
+                    )
+                except Exception:
+                    self._driver.execute_cdp_cmd(
+                        "Page.setDownloadBehavior",
+                        {"behavior": "allow", "downloadPath": self.download_dir},
+                    )
+            self._downloads_enabled = True
+        except Exception:
+            self._downloads_enabled = False
+
+    def list_downloads(self) -> list[dict[str, Any]]:
+        if not self.download_dir:
+            return []
+        directory = Path(self.download_dir)
+        if not directory.exists():
+            return []
+        files: list[dict[str, Any]] = []
+        for path in directory.iterdir():
+            if not path.is_file():
+                continue
+            if path.name.endswith(".crdownload") or path.name.endswith(".tmp"):
+                continue
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            files.append(
+                {
+                    "name": path.name,
+                    "path": str(path.resolve()),
+                    "bytes": stat.st_size,
+                    "mtime": stat.st_mtime,
+                }
+            )
+        return sorted(files, key=lambda item: item["mtime"])
+
+    def wait_for_new_downloads(
+        self, baseline: set[tuple[str, int, float]], timeout: float
+    ) -> list[dict[str, Any]]:
+        deadline = time.monotonic() + timeout
+        latest: list[dict[str, Any]] = []
+        while True:
+            latest = [
+                item
+                for item in self.list_downloads()
+                if (item["path"], item["bytes"], item["mtime"]) not in baseline
+            ]
+            if latest:
+                return latest
+            if time.monotonic() >= deadline:
+                partial = []
+                directory = Path(self.download_dir) if self.download_dir else None
+                if directory and directory.exists():
+                    partial = [
+                        str(path.resolve())
+                        for path in directory.iterdir()
+                        if path.is_file() and path.name.endswith(".crdownload")
+                    ]
+                raise ToolError(
+                    "download_timeout",
+                    f"等待下载完成超时（{timeout}s）",
+                    hint="确认点击触发了下载，或提高 timeout",
+                    details={"partial": partial, "download_dir": self.download_dir},
+                )
+            time.sleep(0.2)
+
+    def download_baseline(self) -> set[tuple[str, int, float]]:
+        return {
+            (item["path"], item["bytes"], item["mtime"])
+            for item in self.list_downloads()
+        }
+
+    def upload_files(self, ref: str, paths: list[str]) -> None:
+        def upload() -> None:
+            if self._cdp is not None:
+                element = self._cdp.select(self._ref_selector(ref), timeout=2)
+                element.send_file(*paths)
+            else:
+                element = self._find_element(ref)
+                element.send_keys("\n".join(paths))
+
+        self._run_native(ref, upload)
+
+    def _close_extra_windows(self) -> None:
+        # --restore-last-session 会恢复上次标签页；只保留当前页，避免多 tab 干扰
+        if self._driver is None:
+            return
+        try:
+            handles = list(self._driver.window_handles)
+            if len(handles) <= 1:
+                return
+            current = self._driver.current_window_handle
+            for handle in handles:
+                if handle == current:
+                    continue
+                try:
+                    self._driver.switch_to.window(handle)
+                    self._driver.close()
+                except Exception:
+                    pass
+            self._driver.switch_to.window(current)
+        except Exception:
+            pass
+
     def _install_cdp_dialog_handlers(self) -> None:
         from mycdp import page as cdp_page
 
@@ -273,6 +764,114 @@ class BrowserBackend:
         self._cdp.add_handler(cdp_page.JavascriptDialogOpening, on_open)
         self._cdp.add_handler(cdp_page.JavascriptDialogClosed, on_closed)
 
+    def _install_cdp_log_handlers(self) -> None:
+        from mycdp import log as cdp_log
+        from mycdp import network as cdp_network
+        from mycdp import runtime as cdp_runtime
+
+        def on_console(event) -> None:
+            text = " ".join(remote_text(arg) for arg in (event.args or []))
+            self.logs.add_console(event.type_, text, event.timestamp)
+
+        def on_exception(event) -> None:
+            details = event.exception_details
+            exc = getattr(details, "exception", None)
+            detail_text = remote_text(exc) if exc else str(details.text)
+            text = f"{details.text}: {detail_text}" if detail_text else details.text
+            self.logs.add_console("error", text, event.timestamp)
+
+        def on_log(event) -> None:
+            entry = event.entry
+            self.logs.add_console(
+                entry.level, entry.text, entry.timestamp, source=entry.source
+            )
+
+        def on_request(event) -> None:
+            self.logs.on_request(
+                str(event.request_id),
+                getattr(event.request, "method", ""),
+                getattr(event.request, "url", ""),
+                getattr(event.type_, "value", event.type_),
+                event.wall_time,
+                event.timestamp,
+            )
+
+        def on_response(event) -> None:
+            response = event.response
+            self.logs.on_response(
+                str(event.request_id),
+                getattr(response, "status", None),
+                getattr(response, "mime_type", None),
+                event.timestamp,
+                getattr(response, "headers", None),
+            )
+
+        def on_finished(event) -> None:
+            request_id = str(event.request_id)
+            timestamp = event.timestamp
+            status = self.logs.response_status(request_id)
+            if status is not None and status >= 400:
+                async def fetch_body() -> None:
+                    try:
+                        body, base64_encoded = await self._cdp.page.send(
+                            cdp_network.get_response_body(
+                                cdp_network.RequestId(request_id)
+                            )
+                        )
+                        self.logs.on_body(
+                            request_id,
+                            decode_response_body(body, bool(base64_encoded)),
+                        )
+                    except Exception:
+                        pass
+                    finally:
+                        self.logs.on_finished(request_id, timestamp)
+
+                coro = fetch_body()
+                try:
+                    loop = self._cdp.loop
+                    if loop.is_running():
+                        task = loop.create_task(coro)
+                        self._cdp_tasks.add(task)
+                        task.add_done_callback(self._cdp_tasks.discard)
+                    else:
+                        loop.run_until_complete(coro)
+                    return
+                except Exception:
+                    try:
+                        coro.close()
+                    except Exception:
+                        pass
+            self.logs.on_finished(request_id, timestamp)
+
+        def on_failed(event) -> None:
+            self.logs.on_failed(
+                str(event.request_id),
+                event.error_text,
+                event.timestamp,
+                bool(event.canceled),
+            )
+
+        self._cdp.add_handler(cdp_runtime.ConsoleAPICalled, on_console)
+        self._cdp.add_handler(cdp_runtime.ExceptionThrown, on_exception)
+        self._cdp.add_handler(cdp_log.EntryAdded, on_log)
+        self._cdp.add_handler(cdp_network.RequestWillBeSent, on_request)
+        self._cdp.add_handler(cdp_network.ResponseReceived, on_response)
+        self._cdp.add_handler(cdp_network.LoadingFinished, on_finished)
+        self._cdp.add_handler(cdp_network.LoadingFailed, on_failed)
+        try:
+            self._cdp.loop.run_until_complete(
+                self._cdp.page.send(cdp_runtime.enable())
+            )
+            self._cdp.loop.run_until_complete(
+                self._cdp.page.send(cdp_network.enable())
+            )
+            self._cdp.loop.run_until_complete(
+                self._cdp.page.send(cdp_log.enable())
+            )
+        except Exception:
+            self._logs_unavailable = True
+
     def _cdp_version(self) -> str:
         try:
             ua = self._cdp.get_user_agent()
@@ -281,7 +880,7 @@ class BrowserBackend:
         match = re.search(r"(?:Chrome|Edg)/([0-9.]+)", ua or "")
         return match.group(1) if match else (ua or "")
 
-    def navigate(self, url: str) -> None:
+    def navigate(self, url: str) -> dict[str, Any]:
         try:
             if self._cdp is not None:
                 self._cdp.goto(url)
@@ -290,15 +889,332 @@ class BrowserBackend:
         except Exception as exc:
             name = type(exc).__name__
             if "Timeout" in name:
-                raise ToolError(
-                    "nav_timeout",
-                    f"页面加载超时（{self.page_load_timeout}s）：{url}",
-                    hint="页面可能仍在加载，可稍后调用 snapshot 或 page_info",
-                ) from exc
+                try:
+                    self.wait_document_ready(2.0)
+                except Exception:
+                    pass
+                return {
+                    "partial": True,
+                    "timed_out": True,
+                    "reason": "page_load",
+                    "message": f"页面加载超时（{self.page_load_timeout}s）：{url}",
+                }
             raise ToolError(
                 "navigation_failed",
                 f"导航失败：{name}: {exc}",
                 hint="检查 URL、网络与浏览器状态",
+            ) from exc
+        return {
+            "partial": False,
+            "timed_out": False,
+            "reason": None,
+            "message": None,
+        }
+
+    def reload(self) -> None:
+        try:
+            if self._cdp is not None:
+                self._cdp.reload()
+            else:
+                self._driver.refresh()
+        except Exception as exc:
+            raise ToolError(
+                "navigation_failed",
+                f"刷新失败：{type(exc).__name__}: {exc}",
+                hint="检查浏览器状态",
+            ) from exc
+
+    def go_back(self) -> None:
+        try:
+            if self._cdp is not None:
+                self._cdp.go_back()
+            else:
+                self._driver.back()
+        except Exception as exc:
+            raise ToolError(
+                "navigation_failed",
+                f"后退失败：{type(exc).__name__}: {exc}",
+                hint="确认浏览器有历史记录",
+            ) from exc
+
+    def go_forward(self) -> None:
+        try:
+            if self._cdp is not None:
+                self._cdp.go_forward()
+            else:
+                self._driver.forward()
+        except Exception as exc:
+            raise ToolError(
+                "navigation_failed",
+                f"前进失败：{type(exc).__name__}: {exc}",
+                hint="确认浏览器有前进历史",
+            ) from exc
+
+    def set_viewport(self, width: int, height: int) -> dict[str, Any]:
+        try:
+            if self._cdp is not None:
+                self._cdp.set_window_rect(0, 0, int(width), int(height))
+            else:
+                self._driver.set_window_size(int(width), int(height))
+            data = self.execute_script(
+                "(() => ({width: window.innerWidth, height: window.innerHeight,"
+                " device_pixel_ratio: window.devicePixelRatio || 1}))()"
+            )
+        except ToolError:
+            raise
+        except Exception as exc:
+            raise ToolError(
+                "viewport_failed",
+                f"设置视口失败：{type(exc).__name__}: {exc}",
+            ) from exc
+        if not isinstance(data, dict):
+            data = {}
+        return {
+            "requested": {"width": int(width), "height": int(height)},
+            "viewport": {
+                "width": data.get("width"),
+                "height": data.get("height"),
+                "device_pixel_ratio": data.get("device_pixel_ratio"),
+            },
+        }
+
+    def tab_list(self) -> list[dict[str, Any]]:
+        if self._cdp is not None:
+            tabs = list(self._cdp.get_tabs())
+            active = self._cdp.get_active_tab()
+            result = []
+            for index, tab in enumerate(tabs):
+                target = getattr(tab, "target", None)
+                result.append(
+                    {
+                        "index": index,
+                        "url": getattr(target, "url", "") or "",
+                        "title": getattr(target, "title", "") or "",
+                        "active": tab is active,
+                    }
+                )
+            return result
+        handles = list(self._driver.window_handles)
+        if not handles:
+            return []
+        current = self._driver.current_window_handle
+        result = []
+        for index, handle in enumerate(handles):
+            try:
+                if handle != self._driver.current_window_handle:
+                    self._driver.switch_to.window(handle)
+                url = self._driver.current_url
+            except Exception:
+                url = ""
+            try:
+                title = self._driver.title
+            except Exception:
+                title = ""
+            result.append(
+                {
+                    "index": index,
+                    "url": url,
+                    "title": title,
+                    "active": handle == current,
+                }
+            )
+        try:
+            self._driver.switch_to.window(current)
+        except Exception:
+            pass
+        return result
+
+    def tab_new(self, url: str | None = None, window: bool = False) -> None:
+        try:
+            if self._cdp is not None:
+                self._cdp.open_new_tab(url or "about:blank")
+            else:
+                self._driver.switch_to.new_window("window" if window else "tab")
+                if url:
+                    self._driver.get(url)
+        except Exception as exc:
+            raise ToolError(
+                "tab_failed", f"新建标签页失败：{type(exc).__name__}: {exc}"
+            ) from exc
+
+    def tab_switch(self, index: int) -> None:
+        try:
+            if self._cdp is not None:
+                self._cdp.switch_to_tab(int(index))
+            else:
+                handles = list(self._driver.window_handles)
+                if index < 0 or index >= len(handles):
+                    raise ToolError(
+                        "invalid_argument", f"标签页索引越界：{index}"
+                    )
+                self._driver.switch_to.window(handles[index])
+        except ToolError:
+            raise
+        except Exception as exc:
+            raise ToolError(
+                "tab_failed", f"切换标签页失败：{type(exc).__name__}: {exc}"
+            ) from exc
+
+    def tab_close(self, index: int | None = None) -> None:
+        try:
+            if self._cdp is not None:
+                tabs = list(self._cdp.get_tabs())
+                if not tabs:
+                    return
+                if index is not None:
+                    self._cdp.switch_to_tab(int(index))
+                self._cdp.close_active_tab()
+                remaining = list(self._cdp.get_tabs())
+                if remaining:
+                    self._cdp.switch_to_newest_tab()
+            else:
+                handles = list(self._driver.window_handles)
+                if not handles:
+                    return
+                if index is not None:
+                    if index < 0 or index >= len(handles):
+                        raise ToolError(
+                            "invalid_argument", f"标签页索引越界：{index}"
+                        )
+                    self._driver.switch_to.window(handles[index])
+                self._driver.close()
+                remaining = list(self._driver.window_handles)
+                if remaining:
+                    self._driver.switch_to.window(remaining[-1])
+        except ToolError:
+            raise
+        except Exception as exc:
+            raise ToolError(
+                "tab_failed", f"关闭标签页失败：{type(exc).__name__}: {exc}"
+            ) from exc
+
+    def get_all_cookies(self) -> list[dict[str, Any]]:
+        if self._cdp is not None:
+            from mycdp import network as cdp_network
+
+            cookies = self._cdp.loop.run_until_complete(
+                self._cdp.page.send(cdp_network.get_all_cookies())
+            )
+            return [cookie.to_json() for cookie in cookies]
+        try:
+            data = self._driver.execute_cdp_cmd("Network.getAllCookies", {})
+        except Exception:
+            return list(self._driver.get_cookies())
+        if isinstance(data, dict):
+            return list(data.get("cookies") or [])
+        return []
+
+    def set_all_cookies(self, cookies: list[dict[str, Any]]) -> None:
+        if self._cdp is not None:
+            from mycdp import network as cdp_network
+
+            params = []
+            for cookie in cookies:
+                same_site = cookie.get("sameSite")
+                if same_site:
+                    try:
+                        same_site = cdp_network.CookieSameSite(str(same_site))
+                    except ValueError:
+                        same_site = None
+                params.append(
+                    cdp_network.CookieParam(
+                        name=str(cookie["name"]),
+                        value=str(cookie["value"]),
+                        url=cookie.get("url"),
+                        domain=cookie.get("domain"),
+                        path=cookie.get("path"),
+                        secure=cookie.get("secure"),
+                        http_only=cookie.get("httpOnly"),
+                        same_site=same_site,
+                        expires=cookie.get("expires"),
+                    )
+                )
+            self._cdp.loop.run_until_complete(
+                self._cdp.page.send(cdp_network.set_cookies(params))
+            )
+            return
+        payload = []
+        allowed = (
+            "name",
+            "value",
+            "url",
+            "domain",
+            "path",
+            "secure",
+            "httpOnly",
+            "sameSite",
+            "expires",
+            "priority",
+            "sourceScheme",
+            "sourcePort",
+        )
+        for cookie in cookies:
+            payload.append({key: cookie[key] for key in allowed if key in cookie})
+        self._driver.execute_cdp_cmd("Network.setCookies", {"cookies": payload})
+
+    def clear_all_cookies(self) -> None:
+        if self._cdp is not None:
+            from mycdp import network as cdp_network
+
+            self._cdp.loop.run_until_complete(
+                self._cdp.page.send(cdp_network.clear_browser_cookies())
+            )
+            return
+        self._driver.execute_cdp_cmd("Network.clearBrowserCookies", {})
+
+    def print_pdf(
+        self,
+        path: str,
+        landscape: bool = False,
+        print_background: bool = True,
+        paper_width: float = 8.27,
+        paper_height: float = 11.69,
+        margin: float = 0.4,
+    ) -> bytes:
+        params = {
+            "landscape": bool(landscape),
+            "printBackground": bool(print_background),
+            "paperWidth": float(paper_width),
+            "paperHeight": float(paper_height),
+            "marginTop": float(margin),
+            "marginBottom": float(margin),
+            "marginLeft": float(margin),
+            "marginRight": float(margin),
+            "preferCSSPageSize": False,
+        }
+        try:
+            if self._cdp is not None:
+                from mycdp import page as cdp_page
+
+                result = self._cdp.loop.run_until_complete(
+                    self._cdp.page.send(
+                        cdp_page.print_to_pdf(
+                            landscape=params["landscape"],
+                            print_background=params["printBackground"],
+                            paper_width=params["paperWidth"],
+                            paper_height=params["paperHeight"],
+                            margin_top=params["marginTop"],
+                            margin_bottom=params["marginBottom"],
+                            margin_left=params["marginLeft"],
+                            margin_right=params["marginRight"],
+                            prefer_css_page_size=False,
+                        )
+                    )
+                )
+                data = result[0] if isinstance(result, tuple) else result
+            else:
+                result = self._driver.execute_cdp_cmd("Page.printToPDF", params)
+                data = result.get("data", "")
+            payload = base64.b64decode(data)
+            target = Path(path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(payload)
+            return payload
+        except Exception as exc:
+            raise ToolError(
+                "pdf_failed",
+                f"生成 PDF 失败：{type(exc).__name__}: {exc}",
+                hint="确认页面可打印且浏览器仍在运行",
             ) from exc
 
     def execute_script(self, expression: str) -> Any:
@@ -308,11 +1224,14 @@ class BrowserBackend:
             return self._cdp.execute_script(expression)
         return self._driver.execute_script("return (" + expression.strip() + ")")
 
-    def execute_async_script(self, expression: str) -> Any:
+    def execute_async_script(self, expression: str, timeout: float | None = None) -> Any:
         if self._cdp is not None:
-            return self._cdp.loop.run_until_complete(
-                self._cdp.page.evaluate(expression.strip(), await_promise=True)
-            )
+            coro = self._cdp.page.evaluate(expression.strip(), await_promise=True)
+            if timeout:
+                import asyncio
+
+                coro = asyncio.wait_for(coro, timeout=float(timeout) + 1.0)
+            return self._cdp.loop.run_until_complete(coro)
         wrapper = (
             "const cb = arguments[arguments.length - 1];\n"
             "Promise.resolve(" + expression.strip() + ").then(\n"
@@ -320,7 +1239,21 @@ class BrowserBackend:
             "  (error) => cb({__error__: String((error && error.message) || error)})\n"
             ");"
         )
-        return self._driver.execute_async_script(wrapper)
+        if timeout:
+            try:
+                self._driver.set_script_timeout(float(timeout) + 1.0)
+            except Exception:
+                pass
+        try:
+            return self._driver.execute_async_script(wrapper)
+        finally:
+            if timeout:
+                try:
+                    self._driver.set_script_timeout(
+                        max(10.0, self.page_load_timeout)
+                    )
+                except Exception:
+                    pass
 
     @property
     def current_url(self) -> str:
@@ -356,37 +1289,220 @@ class BrowserBackend:
                 return state
             time.sleep(0.1)
 
-    def snapshot(
-        self, max_nodes: int, max_chars: int, ref_base: int = 0
+    def wait_until(
+        self,
+        wait_until: str = "render",
+        timeout: float = 5.0,
+        min_nodes: int = 0,
     ) -> dict[str, Any]:
-        expression = SNAPSHOT_JS.replace("__MAX_NODES__", str(max_nodes)).replace(
-            "__REF_BASE__", str(max(0, int(ref_base)))
-        )
-        try:
-            data = self.execute_script(expression)
-        except Exception as exc:
+        mode = (wait_until or "render").strip().lower()
+        if mode not in ("none", "load", "domcontentloaded", "networkidle", "render"):
             raise ToolError(
-                "snapshot_failed",
-                f"页面快照失败：{type(exc).__name__}: {exc}",
-                hint="页面可能已跳转或关闭；先调用 page_info 检查状态",
-            ) from exc
-        if not isinstance(data, dict):
-            raise ToolError(
-                "snapshot_failed",
-                "快照脚本返回了非对象结果",
-                details={"type": type(data).__name__},
+                "invalid_argument",
+                f"未知的 wait_until：{wait_until}",
+                hint="load / domcontentloaded / networkidle / render / none",
             )
-        text, render_stats = render_snapshot(data, max_chars=max_chars)
-        stats = dict(data.get("stats") or {})
-        stats.update(render_stats)
+        try:
+            timeout_value = float(timeout)
+        except (TypeError, ValueError) as exc:
+            raise ToolError("invalid_argument", "settle_timeout 必须是数字") from exc
+        timeout_value = max(0.1, min(timeout_value, 120.0))
+        try:
+            min_nodes_value = max(0, int(min_nodes))
+        except (TypeError, ValueError) as exc:
+            raise ToolError("invalid_argument", "min_nodes 必须是非负整数") from exc
+        if mode == "none":
+            return {
+                "wait_until": mode,
+                "skipped": True,
+                "elapsed_ms": 0.0,
+                "timed_out": False,
+            }
+
+        started = time.monotonic()
+        deadline = started + timeout_value
+        ready_target = "interactive" if mode == "domcontentloaded" else "complete"
+        ready_ok = False
+        timed_out = False
+        state: dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            try:
+                data = self.execute_script(PAGE_STATE_JS)
+            except Exception:
+                data = {}
+            if isinstance(data, dict):
+                state = data
+            ready = str(state.get("ready") or "")
+            if ready_target == "interactive":
+                if ready in ("interactive", "complete"):
+                    ready_ok = True
+                    break
+            elif ready == "complete":
+                ready_ok = True
+                break
+            time.sleep(0.1)
+        if not ready_ok:
+            timed_out = True
+
+        settle_info: dict[str, Any] | None = None
+        if mode in ("networkidle", "render"):
+            remaining = deadline - time.monotonic()
+            if remaining > 0.05:
+                settle_info = self.settle(remaining)
+
+        if mode == "render" and min_nodes_value > 0:
+            node_ok = False
+            while time.monotonic() < deadline:
+                try:
+                    data = self.execute_script(PAGE_STATE_JS)
+                except Exception:
+                    data = {}
+                if isinstance(data, dict):
+                    state = data
+                if int(state.get("node_count") or 0) >= min_nodes_value:
+                    node_ok = True
+                    break
+                time.sleep(0.1)
+            if not node_ok:
+                timed_out = True
+            remaining = deadline - time.monotonic()
+            if node_ok and remaining > 0.2 and settle_info is not None:
+                settle_info = self.settle(min(2.0, remaining))
+
+        if mode == "render":
+            content_ok = (
+                int(state.get("meaningful_count") or 0) > 0
+                or int(state.get("text_len") or 0) > 0
+            )
+            if not content_ok:
+                # 空壳/首屏未渲染：给延迟脚本最多 1.5s 的渲染宽限
+                grace_deadline = min(deadline, time.monotonic() + 1.5)
+                while time.monotonic() < grace_deadline:
+                    try:
+                        data = self.execute_script(PAGE_STATE_JS)
+                    except Exception:
+                        data = {}
+                    if isinstance(data, dict):
+                        state = data
+                    if (
+                        int(state.get("meaningful_count") or 0) > 0
+                        or int(state.get("text_len") or 0) > 0
+                    ):
+                        content_ok = True
+                        break
+                    time.sleep(0.1)
+                if content_ok:
+                    remaining = deadline - time.monotonic()
+                    if remaining > 0.2:
+                        settle_info = self.settle(min(2.0, remaining))
+                else:
+                    timed_out = True
+
+        if settle_info is not None and settle_info.get("reason") == "timeout":
+            timed_out = True
+        try:
+            data = self.execute_script(PAGE_STATE_JS)
+            if isinstance(data, dict):
+                state = data
+        except Exception:
+            pass
         return {
-            "doc_id": data.get("doc_id"),
-            "url": data.get("url") or self.current_url,
-            "title": data.get("title") or self.title,
-            "snapshot": text,
-            "stats": stats,
-            "tree": data.get("tree"),
+            "wait_until": mode,
+            "min_nodes": min_nodes_value,
+            "elapsed_ms": round((time.monotonic() - started) * 1000, 1),
+            "ready_state": state.get("ready"),
+            "node_count": int(state.get("node_count") or 0),
+            "text_len": int(state.get("text_len") or 0),
+            "meaningful_count": int(state.get("meaningful_count") or 0),
+            "resource_count": int(state.get("resource_count") or 0),
+            "settle": settle_info,
+            "timed_out": timed_out,
         }
+
+    def snapshot(
+        self,
+        max_nodes: int,
+        max_chars: int,
+        ref_base: int = 0,
+        mode: str | None = "auto",
+        prefer: str | None = None,
+    ) -> dict[str, Any]:
+        requested = validate_snapshot_mode(mode)
+        attempts = ("semantic", "dom") if requested == "auto" else (requested,)
+        last_error: Exception | None = None
+        semantic_result: dict[str, Any] | None = None
+        for index, current in enumerate(attempts):
+            expression = snapshot_js(
+                max_nodes, ref_base, mode=current, prefer=prefer
+            )
+            try:
+                data = self.execute_script(expression)
+            except Exception as exc:
+                last_error = exc
+                if current == "semantic" and requested == "auto":
+                    continue
+                if semantic_result is not None:
+                    return semantic_result
+                raise ToolError(
+                    "snapshot_failed",
+                    f"页面快照失败：{type(exc).__name__}: {exc}",
+                    hint="页面可能已跳转或关闭；先调用 page_info 检查状态",
+                ) from exc
+            if not isinstance(data, dict):
+                last_error = ValueError("snapshot script returned non-object")
+                if current == "semantic" and requested == "auto":
+                    continue
+                if semantic_result is not None:
+                    return semantic_result
+                raise ToolError(
+                    "snapshot_failed",
+                    "快照脚本返回了非对象结果",
+                    details={"type": type(data).__name__},
+                )
+            text, render_stats = render_snapshot(data, max_chars=max_chars)
+            stats = dict(data.get("stats") or {})
+            stats.update(render_stats)
+            stats.setdefault("mode", current)
+            stats["requested_mode"] = requested
+            tree = data.get("tree")
+            if "interactive_count" not in stats and tree is not None:
+                stats["interactive_count"] = count_interactive_nodes(tree)
+            included = int(stats.get("included_nodes") or 0)
+            interactive_count = int(stats.get("interactive_count") or 0)
+            result = {
+                "doc_id": data.get("doc_id"),
+                "url": data.get("url") or self.current_url,
+                "title": data.get("title") or self.title,
+                "mode": current,
+                "requested_mode": requested,
+                "interactive_count": interactive_count,
+                "snapshot": text,
+                "stats": stats,
+                "tree": tree,
+            }
+            if current == "semantic":
+                semantic_result = result
+                if requested == "auto" and (included <= 0 or interactive_count <= 0):
+                    continue
+                return result
+            if semantic_result is not None:
+                semantic_included = int(
+                    (semantic_result.get("stats") or {}).get("included_nodes") or 0
+                )
+                if (
+                    semantic_included > 0
+                    and interactive_count
+                    <= int(semantic_result.get("interactive_count") or 0)
+                ):
+                    return semantic_result
+            return result
+        if semantic_result is not None:
+            return semantic_result
+        raise ToolError(
+            "snapshot_failed",
+            f"页面快照失败：{last_error or 'no snapshot backend'}",
+            hint="页面可能已跳转或关闭；先调用 page_info 检查状态",
+        )
 
     def _ref_selector(self, ref: str) -> str:
         return f'[data-mcp-ref="{ref}"]'
@@ -443,36 +1559,60 @@ class BrowserBackend:
             ) from exc
         return data if isinstance(data, dict) else {"found": False}
 
-    def click_ref(self, ref: str, button: str = "left", count: int = 1) -> None:
-        if self._cdp is not None:
-            if button == "left" and count == 1:
-                self._run_native(
-                    ref, lambda: self._cdp.click(self._ref_selector(ref), timeout=2)
-                )
-                return
+    def click_ref(
+        self, ref: str, button: str = "left", count: int = 1
+    ) -> dict[str, Any] | None:
+        try:
+            if self._cdp is not None:
+                if button == "left" and count == 1:
+                    self._run_native(
+                        ref, lambda: self._cdp.click(self._ref_selector(ref), timeout=2)
+                    )
+                    return None
 
-            def cdp_click() -> None:
-                rect = self.probe_ref(ref).get("rect") or {}
-                x = float(rect.get("x", 0)) + float(rect.get("width", 0)) / 2
-                y = float(rect.get("y", 0)) + float(rect.get("height", 0)) / 2
-                counts = (1, 2) if button == "left" and count == 2 else (1,)
-                self._cdp_dispatch_mouse(x, y, button=button, counts=counts)
+                def cdp_click() -> None:
+                    rect = self.probe_ref(ref).get("rect") or {}
+                    x = float(rect.get("x", 0)) + float(rect.get("width", 0)) / 2
+                    y = float(rect.get("y", 0)) + float(rect.get("height", 0)) / 2
+                    counts = (1, 2) if button == "left" and count == 2 else (1,)
+                    self._cdp_dispatch_mouse(x, y, button=button, counts=counts)
 
-            self._run_native(ref, cdp_click)
-            return
+                self._run_native(ref, cdp_click)
+                return None
 
-        def click() -> None:
-            from selenium.webdriver.common.action_chains import ActionChains
+            def click() -> None:
+                from selenium.webdriver.common.action_chains import ActionChains
 
-            element = self._find_element(ref)
-            if button == "left" and count == 1:
-                element.click()
-            elif button == "left" and count == 2:
-                ActionChains(self._driver).double_click(element).perform()
-            else:
-                ActionChains(self._driver).context_click(element).perform()
+                element = self._find_element(ref)
+                if button == "left" and count == 1:
+                    element.click()
+                elif button == "left" and count == 2:
+                    ActionChains(self._driver).double_click(element).perform()
+                else:
+                    ActionChains(self._driver).context_click(element).perform()
 
-        self._run_native(ref, click)
+            self._run_native(ref, click)
+            return None
+        except ToolError as exc:
+            if exc.code not in ("not_actionable", "action_failed"):
+                raise
+            original = exc
+        fallback = self._js_click(ref, button, count)
+        if fallback.get("clicked"):
+            return {"via": "js"}
+        raise original
+
+    def _js_click(self, ref: str, button: str, count: int) -> dict[str, Any]:
+        expression = (
+            CLICK_JS.replace("__REF_JSON__", json.dumps(ref))
+            .replace("__BUTTON_JSON__", json.dumps("right" if button == "right" else "left"))
+            .replace("__COUNT_JSON__", "2" if count == 2 else "1")
+        )
+        try:
+            data = self.execute_script(expression)
+        except Exception:
+            return {"clicked": False, "reason": "script_error"}
+        return data if isinstance(data, dict) else {"clicked": False, "reason": "invalid_result"}
 
     def type_ref(
         self, ref: str, text: str, clear: bool = True, submit: bool = False
@@ -510,6 +1650,62 @@ class BrowserBackend:
                 element.send_keys(Keys.ENTER)
 
         self._run_native(ref, type_text)
+
+    def fill_ref(
+        self,
+        ref: str,
+        value: str,
+        clear: bool = True,
+        verify: bool = True,
+    ) -> dict[str, Any]:
+        expression = (
+            FILL_JS.replace("__FORM_HELPERS__", FORM_HELPERS_JS)
+            .replace("__REF_JSON__", json.dumps(ref))
+            .replace("__VALUE_JSON__", json.dumps(str(value)))
+            .replace("__CLEAR_JSON__", "true" if clear else "false")
+        )
+        try:
+            data = self.execute_script(expression)
+        except Exception as exc:
+            raise ToolError(
+                "action_failed",
+                f"填充输入框失败：{type(exc).__name__}: {exc}",
+                hint="确认页面仍可操作后重新调用 snapshot",
+                details={"ref": ref},
+            ) from exc
+        if not isinstance(data, dict):
+            data = {}
+        raw_value = str(data.get("value") or "")
+        field_type = str(data.get("type") or "")
+        verified = data.get("verified")
+        if verified is None:
+            verified = raw_value == str(value)
+        return {
+            "found": bool(data.get("found")),
+            "editable": bool(data.get("editable")),
+            "tag": str(data.get("tag") or ""),
+            "type": field_type,
+            "value": "•••" if field_type == "password" else raw_value[:200],
+            "value_len": len(raw_value),
+            "verified": bool(verified),
+            "validation_message": str(data.get("validation_message") or ""),
+            "form_error": str(data.get("form_error") or ""),
+            "doc_id": data.get("doc_id"),
+        }
+
+    def form_state(self) -> dict[str, Any]:
+        expression = FORM_STATE_JS.replace("__FORM_HELPERS__", FORM_HELPERS_JS)
+        try:
+            data = self.execute_script(expression)
+        except Exception as exc:
+            raise ToolError(
+                "action_failed",
+                f"读取表单状态失败：{type(exc).__name__}: {exc}",
+                hint="确认页面已完成加载后重试",
+            ) from exc
+        if not isinstance(data, dict):
+            raise ToolError("action_failed", "表单状态返回了非对象结果")
+        return data
 
     def select_option(self, ref: str, index: int) -> dict[str, Any]:
         if self._cdp is not None:
@@ -811,6 +2007,122 @@ class BrowserBackend:
 
         self._cdp.loop.run_until_complete(run())
 
+    @property
+    def logs_enabled(self) -> bool:
+        return self.logs is not None and not self._logs_unavailable
+
+    def poll_logs(self) -> None:
+        if self.logs is None or self._logs_unavailable:
+            return
+        if self._driver is None:
+            return
+        try:
+            performance = self._driver.get_log("performance")
+        except Exception:
+            self._logs_unavailable = True
+            return
+        for item in performance:
+            self._ingest_performance(item)
+        try:
+            browser = self._driver.get_log("browser")
+        except Exception:
+            return
+        for item in browser:
+            self.logs.add_console(
+                item.get("level"),
+                item.get("message"),
+                item.get("timestamp"),
+                source=item.get("source"),
+            )
+
+    def _ingest_performance(self, item: dict[str, Any]) -> None:
+        message = item.get("message")
+        if not message or self.logs is None:
+            return
+        try:
+            data = json.loads(message)
+        except (TypeError, ValueError):
+            return
+        payload = data.get("message") or {}
+        method = payload.get("method")
+        params = payload.get("params") or {}
+        if not method:
+            return
+        if method == "Network.requestWillBeSent":
+            request = params.get("request") or {}
+            self.logs.on_request(
+                str(params.get("requestId") or ""),
+                request.get("method", ""),
+                request.get("url", ""),
+                params.get("type", ""),
+                params.get("wallTime"),
+                params.get("timestamp"),
+            )
+        elif method == "Network.responseReceived":
+            response = params.get("response") or {}
+            self.logs.on_response(
+                str(params.get("requestId") or ""),
+                response.get("status"),
+                response.get("mimeType"),
+                params.get("timestamp"),
+                response.get("headers"),
+            )
+        elif method == "Network.loadingFinished":
+            self.logs.on_finished(
+                str(params.get("requestId") or ""), params.get("timestamp")
+            )
+        elif method == "Network.loadingFailed":
+            self.logs.on_failed(
+                str(params.get("requestId") or ""),
+                params.get("errorText"),
+                params.get("timestamp"),
+                bool(params.get("canceled")),
+            )
+
+    def console_logs(
+        self,
+        level: str | None = None,
+        text_contains: str | None = None,
+        limit: int = 100,
+        clear: bool = False,
+    ) -> list[dict[str, Any]]:
+        self.poll_logs()
+        if self.logs is None:
+            return []
+        return self.logs.console_logs(
+            level=level,
+            text_contains=text_contains,
+            limit=limit,
+            clear=clear,
+        )
+
+    def network_logs(
+        self,
+        url_contains: str | None = None,
+        limit: int = 100,
+        clear: bool = False,
+        include_body: bool = True,
+        include_headers: bool = False,
+    ) -> list[dict[str, Any]]:
+        self.poll_logs()
+        if self.logs is None:
+            return []
+        return self.logs.network_logs(
+            url_contains=url_contains,
+            limit=limit,
+            clear=clear,
+            include_body=include_body,
+            include_headers=include_headers,
+        )
+
+    def clear_logs(self) -> None:
+        if self.logs is not None:
+            self.logs.clear()
+
+    def clear_network_logs(self) -> None:
+        if self.logs is not None:
+            self.logs.clear_network()
+
     def settle(self, timeout: float) -> dict[str, Any]:
         try:
             data = self.execute_async_script(render_settle_js(timeout))
@@ -827,22 +2139,46 @@ class BrowserBackend:
     def has_dialog(self) -> bool:
         if self._driver is not None:
             try:
-                self._driver.switch_to.alert
-                return True
+                alert = self._driver.switch_to.alert
             except Exception:
                 return False
+            message = ""
+            try:
+                message = alert.text
+            except Exception:
+                pass
+            self._dialog_open = True
+            self._dialog_info = {"type": "native", "message": message}
+            return True
         return self._dialog_open
+
+    def wait_dialog(self, timeout: float = 1.5) -> dict[str, Any] | None:
+        try:
+            deadline = time.monotonic() + max(0.0, float(timeout))
+        except (TypeError, ValueError):
+            deadline = time.monotonic() + 1.5
+        while True:
+            if self.has_dialog():
+                return self.dialog_info()
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.05)
 
     def dialog_info(self) -> dict[str, Any] | None:
         if self._driver is not None:
             try:
                 alert = self._driver.switch_to.alert
-                return {
-                    "type": "native",
-                    "message": alert.text,
-                }
             except Exception:
-                return None
+                return dict(self._dialog_info) if self._dialog_info else None
+            message = ""
+            try:
+                message = alert.text
+            except Exception:
+                pass
+            info = {"type": "native", "message": message}
+            self._dialog_open = True
+            self._dialog_info = dict(info)
+            return info
         return dict(self._dialog_info) if self._dialog_info else None
 
     def handle_dialog(self, action: str, text: str | None = None) -> dict[str, Any]:
@@ -864,6 +2200,8 @@ class BrowserBackend:
                 alert.accept()
             else:
                 alert.dismiss()
+            self._dialog_open = False
+            self._dialog_info = None
             return info
 
         if self._cdp is not None:
@@ -936,12 +2274,23 @@ class BrowserBackend:
                 hint="等待页面稳定或关闭遮挡层后重试",
                 details={"ref": ref, "reason": reason},
             )
-        if "alert" in lowered or "dialog" in lowered:
+        if name in (
+            "UnexpectedAlertPresentException",
+            "NoAlertPresentException",
+        ) or any(
+            marker in lowered
+            for marker in (
+                "unexpected alert",
+                "alert open",
+                "user dialog",
+                "javascript dialog",
+            )
+        ):
             return ToolError(
                 "dialog_open",
                 f"存在未处理的对话框：{message[:200]}",
                 hint="使用 dialog 工具 accept/dismiss",
-                details={"ref": ref},
+                details={"ref": ref, "dialog": self.dialog_info()},
             )
         if name == "TimeoutException" or "timeout" in lowered:
             return ToolError(
@@ -959,6 +2308,9 @@ class BrowserBackend:
     def quit(self) -> None:
         self._dialog_open = False
         self._dialog_info = None
+        if self._driver is not None or self._cdp is not None:
+            # 给 Chrome 一点时间把 localStorage / session 状态刷盘
+            time.sleep(0.1)
         if self._cdp is not None:
             try:
                 self._cdp.quit()
