@@ -1,7 +1,8 @@
 # selsnap Performance Tools 规格（P0）
 
 - 版本：0.1（2026-12-24）
-- 状态：P0 已实现（`src/selsnap/performance.py`、`backend.performance_record`、server 5 个工具、`tests/test_performance.py`；真实浏览器 standard/cdp 冒烟通过）
+- 状态：P0 已实现；P1 部分实现（`performance_view`、`network_timing`；`performance_trace`/`coverage` 待实现）
+- 实现位置：`src/selsnap/performance.py`、`backend.performance_record`、server 工具、`tests/test_performance.py`；真实浏览器 standard/cdp 冒烟通过
 - 适用范围：P0 五个工具 `performance_record` / `performance_summary` / `performance_items` / `performance_detail` / `performance_diff`
 - 关联实验：`spikes/perf-vision-exp/`（Round 3–4 结论：精确数值/推导以结构化文本为主；图片仅作可选/模式识别）
 
@@ -236,15 +237,31 @@ capabilities: early_injection=on early=on cdp_metrics=on partial=off
 - `src/selsnap/server.py`：注册 5 个 `@_tool()` 工具；`performance_record` 经 `_action`/actor write，其余经 `_guarded` + `get(actor,"read")`；参数校验在 server 层做，业务在 backend/performance。
 - `src/selsnap/config.py`：不新增必需 CLI；可选后续 `--perf-retention`（P1）。P0 使用固定常量（保留 8 个 recording，上限 200/300/100）。
 
-## 10. P1 / P2 路线（不在本次实现）
+## 10. P1 / P2 路线（P1 部分已实现）
 
 - **P1**
-  - `performance_view(session, recording_id=None, style="llm", range_ms=None)`：从 recording 生成 LLM 优化布局图（MCP image + token 图例文本）；可选 `devtools` 风格；按实验结论，图只作模式识别补充，不替代 summary 数值。
-  - `performance_trace`：CDP Tracing 原始 trace 落 artifact，返回路径/hash/大小；`performance_detail` 对长任务可按 trace 给出调用栈（`sN` token）。
-  - `coverage(session, kind="js"|"css")`：未使用字节/token。
-  - `network_timing(session, ...)`：waterfall 时间分解（DNS/TCP/TLS/TTFB/download）。
+  - `performance_view(session, recording_id=None, style="llm"|"devtools")`（**已实现**）：从 recording 生成 LLM 优化布局图（MCP image + token 图例/摘要）；`style="devtools"` 为深色时间线风格。按实验结论，图只作模式识别补充，不替代 summary 数值。
+  - `network_timing(session, recording_id=None, url_contains=None, limit=20, sort="duration"|"start"|"wait"|"download", min_ms=None, third_party=None)`（**已实现**）：资源时间分解（DNS/connect/TLS/等待 TTFB/下载 + protocol/delivery_type）。采集器已扩展这些字段，`performance_detail(nX)` 也会返回完整字段。
+  - `performance_trace`（待实现）：CDP Tracing 原始 trace 落 artifact，返回路径/hash/大小；`performance_detail` 对长任务可按 trace 给出调用栈（`sN` token）。
+  - `coverage(session, kind="js"|"css")`（待实现）：未使用字节/token。
 - **P2**：`memory_snapshot`、`audit`（Lighthouse 子集）、`frame_snapshot`（iframe）。
 - 注：P1 的 trace/图仍遵守“文本事实 + token 为准、artifact 落盘、不把原始 trace 塞上下文”的原则。
+
+## 10.1 P1 已实现工具契约（2026-12-24 追加）
+
+### `performance_view(session, recording_id=None, style="llm")`
+
+- 返回 MCP `ImageContent`（PNG）+ 文本 JSON `meta`；`meta` 含 `recording_id/style/width/height/bytes/sha256/summary/legend/note`。
+- `legend` 列出图中展示的长任务/资源/偏移/insight token 与关键数值；`summary` 与 `performance_summary` 同一 renderer。
+- 图包含：header（title/url/range/vitals chips/runtime）、长任务条形（llm 按耗时降序 / devtools 按时间）、Top 资源表、布局偏移、insights、footer。
+- 错误：`recording_not_found`、`invalid_argument`（style）；与 screenshot 一样返回 `CallToolResult(is_error=True)`。
+
+### `network_timing(session, recording_id=None, url_contains=None, limit=20, sort="duration", min_ms=None, third_party=None)`
+
+- 基于 recording 的 `resources`（由 PerformanceResourceTiming 采集，已扩展 `dns_ms/connect_ms/tls_ms/wait_ms/download_ms/protocol/delivery_type`）。
+- 返回 `{sort, limit, total_matched, count, truncated, items}`；item 字段：`token,url,domain,initiator,start_ms,dur_ms,transfer_kb,encoded_kb,decoded_kb,third_party,render_blocking,dns_ms,connect_ms,tls_ms,wait_ms,download_ms,protocol,delivery_type`。
+- 跨域且无 `Timing-Allow-Origin` 时部分 timing 字段可能为 0；`transferSize` 同理；这是浏览器限制，返回中保持真实 0 值，不伪造。
+- 错误：`invalid_argument`、`recording_not_found`。
 
 ## 11. 验收标准（P0）
 

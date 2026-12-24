@@ -10,6 +10,8 @@ from selsnap.performance import (
     diff_recordings,
     normalize_cdp_metrics,
     query_items,
+    query_network_timing,
+    render_performance_view,
     render_summary,
     summary_payload,
 )
@@ -546,5 +548,130 @@ def test_server_registers_performance_tools():
         "performance_items",
         "performance_detail",
         "performance_diff",
+        "performance_view",
+        "network_timing",
     ):
         assert callable(getattr(server, name))
+
+
+def test_resource_timing_fields_and_network_timing_query():
+    raw = raw_perf()
+    raw["resources"][0].update(
+        {
+            "dns_ms": 12.5,
+            "connect_ms": 30.0,
+            "tls_ms": 22.0,
+            "wait_ms": 240.0,
+            "download_ms": 195.5,
+            "protocol": "h2",
+            "delivery_type": "cache",
+        }
+    )
+    raw["resources"][1].update(
+        {
+            "dns_ms": 5.0,
+            "connect_ms": 20.0,
+            "tls_ms": 15.0,
+            "wait_ms": 100.0,
+            "download_ms": 10.0,
+            "protocol": "http/1.1",
+        }
+    )
+    rec = make_recording(raw)
+    first = rec["resources"][0]
+    assert first["dns_ms"] == 12.5
+    assert first["connect_ms"] == 30.0
+    assert first["tls_ms"] == 22.0
+    assert first["wait_ms"] == 240.0
+    assert first["download_ms"] == 195.5
+    assert first["protocol"] == "h2"
+    assert first["delivery_type"] == "cache"
+    assert rec["resources"][2]["dns_ms"] == 0.0
+    assert rec["resources"][2]["protocol"] is None
+
+    result = query_network_timing(rec)
+    assert result["count"] == 3
+    assert result["total_matched"] == 3
+    assert [item["token"] for item in result["items"]] == ["n1", "n2", "n3"]
+    by_wait = query_network_timing(rec, sort="wait")
+    assert [item["token"] for item in by_wait["items"]] == ["n1", "n2", "n3"]
+    by_download = query_network_timing(rec, sort="download")
+    assert [item["token"] for item in by_download["items"]] == ["n1", "n2", "n3"]
+    by_start = query_network_timing(rec, sort="start")
+    assert [item["token"] for item in by_start["items"]] == ["n1", "n2", "n3"]
+    filtered = query_network_timing(rec, third_party=True)
+    assert [item["token"] for item in filtered["items"]] == ["n2"]
+    limited = query_network_timing(rec, limit=1)
+    assert limited["count"] == 1 and limited["truncated"] is True
+    assert query_network_timing(rec, url_contains="APP")["items"][0]["token"] == "n1"
+    assert query_network_timing(rec, min_ms=100)["count"] == 2
+    with pytest.raises(ToolError) as info:
+        query_network_timing(rec, sort="bad")
+    assert info.value.code == "invalid_argument"
+    with pytest.raises(ToolError):
+        query_network_timing(rec, limit=0)
+    with pytest.raises(ToolError):
+        query_network_timing(rec, min_ms=-1)
+
+
+def test_render_performance_view_llm_and_devtools():
+    rec = make_recording()
+    png, meta = render_performance_view(rec, "llm")
+    assert png.startswith(b"\x89PNG\r\n\x1a\n")
+    assert meta["recording_id"] == "r1"
+    assert meta["style"] == "llm"
+    assert meta["mime_type"] == "image/png"
+    assert meta["width"] == 1600
+    assert meta["height"] > 800
+    assert meta["bytes"] == len(png)
+    assert len(meta["sha256"]) == 64
+    assert [item["token"] for item in meta["legend"]["long_tasks"]] == ["t1", "t2", "t3"]
+    assert [item["token"] for item in meta["legend"]["resources"]] == ["n1", "n2", "n3"]
+    assert [item["token"] for item in meta["legend"]["shifts"]] == ["l2", "l1"]
+    assert [item["token"] for item in meta["legend"]["insights"]] == [
+        "i1",
+        "i2",
+        "i3",
+        "i4",
+        "i5",
+    ]
+    assert "vitals: fcp=800ms" in meta["summary"]
+    assert "exact values" in meta["note"]
+
+    png2, meta2 = render_performance_view(rec, "llm")
+    assert meta2["sha256"] == meta["sha256"]
+    png3, meta3 = render_performance_view(rec, "devtools")
+    assert meta3["style"] == "devtools"
+    assert meta3["sha256"] != meta["sha256"]
+    assert png3.startswith(b"\x89PNG\r\n\x1a\n")
+    assert [item["token"] for item in meta3["legend"]["long_tasks"]] == ["t1", "t3", "t2"]
+
+    with pytest.raises(ToolError) as info:
+        render_performance_view(rec, "bad")
+    assert info.value.code == "invalid_argument"
+
+
+def test_render_performance_view_handles_empty_recording():
+    raw = {
+        "url": "https://empty.example/",
+        "title": "",
+        "range_ms": 10.0,
+        "capabilities": {
+            "longtask": False,
+            "layout_shift": False,
+            "lcp": False,
+            "paint": False,
+            "early_injection": False,
+            "cdp_metrics": False,
+        },
+    }
+    rec = make_recording(raw)
+    png, meta = render_performance_view(rec)
+    assert png.startswith(b"\x89PNG\r\n\x1a\n")
+    assert meta["legend"]["long_tasks"] == []
+    assert meta["legend"]["resources"] == []
+    assert meta["legend"]["insights"] == []
+    height = meta["height"]
+    png2, meta2 = render_performance_view(rec, "devtools")
+    assert png2.startswith(b"\x89PNG\r\n\x1a\n")
+    assert meta2["height"] > 400

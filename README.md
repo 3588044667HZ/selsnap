@@ -61,7 +61,7 @@ selsnap 把 SeleniumBase 浏览器自动化包装成 MCP 服务。agent 不需�
 - text 定位：`query` / `element_info` / `wait_for` 支持 `kind=text` 或 `text=资料范围`（去空白、大小写不敏感，排除 script/style）
 - `console_logs`：standard/uc 走 browser+performance 日志，CDP 走 Runtime/Log 事件；支持 level/text/limit/clear
 - `network_logs`：method/url/status/ms/mime/error；4xx/5xx 可附带脱敏/截断的响应体与响应头（响应体仅 CDP 模式采集），支持 URL 过滤、limit、clear
-- `performance_*`（P0）：`performance_record/summary/items/detail/diff`；用 PerformanceObserver 采集 FCP/LCP/CLS、长任务、资源、布局偏移，并在可用时合并 CDP 运行时指标；返回文本摘要与 recording 作用域 token（`tN`/`nN`/`lN`/`iN`），支持下钻与前后 diff；完整 trace/调用栈与性能图在 P1（见 `docs/performance-spec.md`）
+- `performance_*`（P0）：`performance_record/summary/items/detail/diff`；用 PerformanceObserver 采集 FCP/LCP/CLS、长任务、资源、布局偏移，并在可用时合并 CDP 运行时指标；返回文本摘要与 recording 作用域 token（`tN`/`nN`/`lN`/`iN`），支持下钻与前后 diff；P1 已加 `performance_view`（LLM 优化图）与 `network_timing`（DNS/connect/TLS/等待/下载分解）；完整 trace/调用栈与 coverage 仍在 P1（见 `docs/performance-spec.md`）
 - `js_eval`：默认 `readonly`，可配 `off|readonly|full`；JSON 序列化、大小上限、脚本超时；readonly 做静态写操作拦截（非安全边界）
 - 导航：`reload` / `back` / `forward` 返回快照与 challenge；`viewport(width,height)` 返回实际 innerWidth/innerHeight
 - profile：`session_open(profile="xxx")` 串行复用登录态；同 profile 不允许并发，owner 文件限制跨 agent 复用；Chrome `--restore-last-session` 保留 session cookie/localStorage，服务重启后重开同 profile 可恢复登录
@@ -105,6 +105,8 @@ selsnap 把 SeleniumBase 浏览器自动化包装成 MCP 服务。agent 不需�
 | `performance_items(session, recording_id=None, kind="longtask", sort="duration", limit=20, min_ms=None, url_contains=None, third_party=None)` | 列出带 token 的长任务/资源/偏移/insights，支持排序与过滤 |
 | `performance_detail(session, ref, recording_id=None)` | 按 token 下钻：字段、归因、时间占比、关联 insights |
 | `performance_diff(session, before, after)` | 对比两次 recording 的指标/长任务/资源/偏移 delta 与证据 token |
+| `performance_view(session, recording_id=None, style="llm")` | 返回 MCP 图像（LLM 优化布局；可选 `devtools` 风格）+ token 图例/摘要；精确数值仍用 summary/items/detail |
+| `network_timing(session, recording_id=None, url_contains=None, limit=20, sort="duration", min_ms=None, third_party=None)` | 返回资源时间分解：DNS/connect/TLS/等待 TTFB/下载 + protocol/delivery_type |
 | `js_eval(session, expression, await_promise=False, timeout=5, max_chars=8192)` | 受控执行 JS 表达式 |
 | `screenshot(session, ref=None, full_page=False, annotate=False, clip=None, format="png", …)` | 返回图像、hash 与元数据 |
 | `click(session, ref, button="left", count=1, full=False, settle_timeout=None)` | 点击元素；原生点击失败/被遮挡时自动 JS 兜底 |

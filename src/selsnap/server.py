@@ -53,6 +53,8 @@ from .performance import (
     detail as performance_detail_view,
     diff_recordings,
     query_items as query_performance_items,
+    query_network_timing,
+    render_performance_view,
     summary_payload as performance_summary_payload,
 )
 from .screenshots import capture_screenshot
@@ -1562,6 +1564,105 @@ def performance_diff(session: str, before: str, after: str) -> dict:
             before_rec = actor.backend.performance_get(str(before).strip())
             after_rec = actor.backend.performance_get(str(after).strip())
             return diff_recordings(before_rec, after_rec)
+
+        return {"ok": True, "session": session, **actor.call(op)}
+
+    return _guarded(run)
+
+
+@_tool(structured_output=False)
+def performance_view(
+    session: str,
+    recording_id: str | None = None,
+    style: str = "llm",
+) -> CallToolResult:
+    """把性能录制渲染为图片（默认 LLM 优化布局）并返回图像 + token 图例/摘要。
+
+    图像只作快速模式识别；精确数值请用 performance_summary / performance_items / performance_detail。
+
+    Args:
+        session: 会话名
+        recording_id: 可选 recording_id；缺省使用最新 recording
+        style: llm（默认：大字号、按耗时排序、直标数值）或 devtools（深色时间线风格）
+    """
+    style_value = (style or "llm").strip().lower()
+    if style_value not in ("llm", "devtools"):
+        payload = ToolError(
+            "invalid_argument", f"未知的 style：{style}", hint="llm / devtools"
+        ).to_payload()
+        return CallToolResult(
+            content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))],
+            structured_content=payload,
+            is_error=True,
+        )
+    try:
+        actor = _get_actor(session, "read")
+        rec = actor.call(lambda: actor.backend.performance_get(recording_id))
+        data, meta = render_performance_view(rec, style=style_value)
+        meta = {"ok": True, "session": session, **meta}
+        encoded = base64.b64encode(data).decode("ascii")
+        return CallToolResult(
+            content=[
+                ImageContent(type="image", data=encoded, mimeType="image/png"),
+                TextContent(type="text", text=json.dumps(meta, ensure_ascii=False)),
+            ],
+            structured_content=meta,
+        )
+    except ToolError as exc:
+        payload = exc.to_payload()
+        return CallToolResult(
+            content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))],
+            structured_content=payload,
+            is_error=True,
+        )
+    except Exception as exc:
+        log.exception("性能视图渲染失败")
+        payload = ToolError(
+            "internal_error",
+            f"{type(exc).__name__}: {exc}",
+            hint="查看服务端日志",
+        ).to_payload()
+        return CallToolResult(
+            content=[TextContent(type="text", text=json.dumps(payload, ensure_ascii=False))],
+            structured_content=payload,
+            is_error=True,
+        )
+
+
+@_tool()
+def network_timing(
+    session: str,
+    recording_id: str | None = None,
+    url_contains: str | None = None,
+    limit: int = 20,
+    sort: str = "duration",
+    min_ms: float | None = None,
+    third_party: bool | None = None,
+) -> dict:
+    """返回 recording 中资源的网络时间分解（DNS/connect/TLS/等待 TTFB/下载）。
+
+    Args:
+        session: 会话名
+        recording_id: 可选 recording_id；缺省使用最新 recording
+        url_contains: 资源 URL 子串过滤（大小写不敏感）
+        limit: 1..100
+        sort: duration（默认）/ start / wait / download
+        min_ms: 最小总耗时（dur_ms）
+        third_party: 仅返回第三方/非第三方资源
+    """
+    def run() -> dict[str, Any]:
+        actor = _get_actor(session, "read")
+
+        def op() -> dict[str, Any]:
+            rec = actor.backend.performance_get(recording_id)
+            return query_network_timing(
+                rec,
+                url_contains=url_contains,
+                limit=limit,
+                sort=sort,
+                min_ms=min_ms,
+                third_party=third_party,
+            )
 
         return {"ok": True, "session": session, **actor.call(op)}
 

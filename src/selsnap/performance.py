@@ -153,6 +153,7 @@ COLLECTOR_JS = r"""
     let resources = [];
     try {
       const entries = performance.getEntriesByType("resource") || [];
+      const span = (a, b) => (a > 0 && b >= a) ? round1(b - a) : 0;
       resources = entries.map((entry) => ({
         url: clip(entry.name || "", 500),
         initiator: clip(entry.initiatorType || "", 60),
@@ -161,7 +162,15 @@ COLLECTOR_JS = r"""
         transfer_bytes: Number(entry.transferSize || 0),
         encoded_bytes: Number(entry.encodedBodySize || 0),
         decoded_bytes: Number(entry.decodedBodySize || 0),
-        render_blocking: entry.renderBlockingStatus ? clip(entry.renderBlockingStatus, 30) : null
+        render_blocking: entry.renderBlockingStatus ? clip(entry.renderBlockingStatus, 30) : null,
+        dns_ms: span(entry.domainLookupStart, entry.domainLookupEnd),
+        connect_ms: span(entry.connectStart, entry.connectEnd),
+        tls_ms: (entry.secureConnectionStart > 0 && entry.connectEnd >= entry.secureConnectionStart)
+          ? round1(entry.connectEnd - entry.secureConnectionStart) : 0,
+        wait_ms: span(entry.requestStart, entry.responseStart),
+        download_ms: span(entry.responseStart, entry.responseEnd),
+        protocol: entry.nextHopProtocol ? clip(entry.nextHopProtocol, 30) : null,
+        delivery_type: entry.deliveryType ? clip(entry.deliveryType, 30) : null
       }));
       resources.sort((a, b) => (b.dur_ms - a.dur_ms) || a.url.localeCompare(b.url));
       resources = resources.slice(0, 800);
@@ -426,6 +435,21 @@ def _normalize_resources(raw: Any, page_url: str) -> tuple[list[dict[str, Any]],
                 "render_blocking": (
                     str(entry.get("render_blocking"))[:30]
                     if entry.get("render_blocking") is not None
+                    else None
+                ),
+                "dns_ms": _r1(entry.get("dns_ms")) or 0.0,
+                "connect_ms": _r1(entry.get("connect_ms")) or 0.0,
+                "tls_ms": _r1(entry.get("tls_ms")) or 0.0,
+                "wait_ms": _r1(entry.get("wait_ms")) or 0.0,
+                "download_ms": _r1(entry.get("download_ms")) or 0.0,
+                "protocol": (
+                    str(entry.get("protocol"))[:30]
+                    if entry.get("protocol") is not None
+                    else None
+                ),
+                "delivery_type": (
+                    str(entry.get("delivery_type"))[:30]
+                    if entry.get("delivery_type") is not None
                     else None
                 ),
             }
@@ -1014,6 +1038,8 @@ def query_items(
                 "transfer_kb": item["transfer_kb"],
                 "third_party": item["third_party"],
                 "render_blocking": item.get("render_blocking"),
+                "wait_ms": item.get("wait_ms", 0.0),
+                "download_ms": item.get("download_ms", 0.0),
             }
             for item in rec.get("resources") or []
         ]
@@ -1368,3 +1394,483 @@ def diff_recordings(before: dict[str, Any], after: dict[str, Any]) -> dict[str, 
         "insights": insights,
         "summary": "\n".join(summary_lines),
     }
+
+
+def query_network_timing(
+    rec: dict[str, Any],
+    *,
+    url_contains: str | None = None,
+    limit: int = 20,
+    sort: str = "duration",
+    min_ms: float | None = None,
+    third_party: bool | None = None,
+) -> dict[str, Any]:
+    sort_value = (sort or "duration").strip().lower()
+    if sort_value not in ("duration", "start", "wait", "download"):
+        raise ToolError(
+            "invalid_argument",
+            f"未知的 sort：{sort}",
+            hint="duration / start / wait / download",
+        )
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+        raise ToolError("invalid_argument", "limit 必须是 1..100 的整数")
+    min_value = None
+    if min_ms is not None:
+        if isinstance(min_ms, bool) or not isinstance(min_ms, (int, float)) or min_ms < 0:
+            raise ToolError("invalid_argument", "min_ms 必须是非负数字")
+        min_value = float(min_ms)
+    url_value = None
+    if url_contains is not None:
+        if not isinstance(url_contains, str) or not url_contains.strip():
+            raise ToolError("invalid_argument", "url_contains 必须是非空字符串")
+        url_value = url_contains.strip().lower()
+    third_value = None
+    if third_party is not None:
+        if not isinstance(third_party, bool):
+            raise ToolError("invalid_argument", "third_party 必须是布尔值")
+        third_value = third_party
+
+    items: list[dict[str, Any]] = []
+    for item in rec.get("resources") or []:
+        if min_value is not None and item["dur_ms"] < min_value:
+            continue
+        if url_value is not None and url_value not in item["url"].lower():
+            continue
+        if third_value is not None and item["third_party"] is not third_value:
+            continue
+        items.append(
+            {
+                "token": item["token"],
+                "url": item["url"],
+                "domain": item["domain"],
+                "initiator": item["initiator"],
+                "start_ms": item["start_ms"],
+                "dur_ms": item["dur_ms"],
+                "transfer_kb": item["transfer_kb"],
+                "encoded_kb": item["encoded_kb"],
+                "decoded_kb": item["decoded_kb"],
+                "third_party": item["third_party"],
+                "render_blocking": item.get("render_blocking"),
+                "dns_ms": item.get("dns_ms", 0.0),
+                "connect_ms": item.get("connect_ms", 0.0),
+                "tls_ms": item.get("tls_ms", 0.0),
+                "wait_ms": item.get("wait_ms", 0.0),
+                "download_ms": item.get("download_ms", 0.0),
+                "protocol": item.get("protocol"),
+                "delivery_type": item.get("delivery_type"),
+            }
+        )
+    if sort_value == "duration":
+        items.sort(key=lambda item: (-item["dur_ms"], item["url"]))
+    elif sort_value == "start":
+        items.sort(key=lambda item: (item["start_ms"], item["url"]))
+    elif sort_value == "wait":
+        items.sort(key=lambda item: (-item["wait_ms"], -item["dur_ms"], item["url"]))
+    else:
+        items.sort(key=lambda item: (-item["download_ms"], -item["dur_ms"], item["url"]))
+    total = len(items)
+    out = items[:limit]
+    return {
+        "sort": sort_value,
+        "limit": limit,
+        "total_matched": total,
+        "count": len(out),
+        "truncated": total > len(out),
+        "items": out,
+    }
+
+
+_FONT_FILES = {
+    "ui": (r"C:\Windows\Fonts\segoeui.ttf", r"C:\Windows\Fonts\arial.ttf"),
+    "bold": (r"C:\Windows\Fonts\segoeuib.ttf", r"C:\Windows\Fonts\arialbd.ttf"),
+    "mono": (r"C:\Windows\Fonts\consola.ttf", r"C:\Windows\Fonts\cour.ttf"),
+    "monobold": (r"C:\Windows\Fonts\consolab.ttf", r"C:\Windows\Fonts\courbd.ttf"),
+}
+_FONT_CACHE: dict[tuple[str, int], Any] = {}
+
+_VIEW_THEMES = {
+    "llm": {
+        "bg": (247, 249, 252),
+        "panel": (255, 255, 255),
+        "border": (208, 213, 221),
+        "text": (17, 24, 39),
+        "muted": (75, 85, 99),
+        "chip": (241, 245, 249),
+        "longtask": (217, 119, 6),
+        "resource": (37, 99, 235),
+        "shift": (124, 58, 237),
+        "insight": (5, 150, 105),
+        "title_size": 26,
+        "section_size": 19,
+        "body_size": 15,
+        "small_size": 13,
+        "row_h": 34,
+    },
+    "devtools": {
+        "bg": (30, 32, 36),
+        "panel": (38, 41, 47),
+        "border": (62, 66, 74),
+        "text": (230, 232, 236),
+        "muted": (163, 169, 180),
+        "chip": (48, 52, 59),
+        "longtask": (242, 180, 50),
+        "resource": (92, 156, 255),
+        "shift": (170, 120, 255),
+        "insight": (80, 200, 140),
+        "title_size": 21,
+        "section_size": 15,
+        "body_size": 13,
+        "small_size": 11,
+        "row_h": 26,
+    },
+}
+
+
+def _font(kind: str, size: int):
+    key = (kind, size)
+    cached = _FONT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    from PIL import ImageFont
+
+    font = None
+    for path in _FONT_FILES.get(kind, ()):
+        try:
+            font = ImageFont.truetype(path, size)
+            break
+        except Exception:
+            continue
+    if font is None:
+        try:
+            font = ImageFont.load_default(size=size)
+        except Exception:
+            font = ImageFont.load_default()
+    _FONT_CACHE[key] = font
+    return font
+
+
+def _text_w(font: Any, text: str) -> float:
+    try:
+        return float(font.getlength(text))
+    except Exception:
+        try:
+            return float(font.getsize(text)[0])
+        except Exception:
+            return float(len(text) * 7)
+
+
+def _wrap_text(text: str, font: Any, max_width: float) -> list[str]:
+    lines: list[str] = []
+    for paragraph in str(text or "").splitlines() or [""]:
+        current = ""
+        for word in paragraph.split():
+            candidate = word if not current else current + " " + word
+            if _text_w(font, candidate) <= max_width:
+                current = candidate
+                continue
+            if current:
+                lines.append(current)
+                current = ""
+            if _text_w(font, word) <= max_width:
+                current = word
+                continue
+            chunk = ""
+            for char in word:
+                if chunk and _text_w(font, chunk + char) > max_width:
+                    lines.append(chunk)
+                    chunk = char
+                else:
+                    chunk += char
+            current = chunk
+        if current:
+            lines.append(current)
+    return lines or [""]
+
+
+def _fit_text(text: str, font: Any, max_width: float) -> str:
+    value = str(text or "")
+    if _text_w(font, value) <= max_width:
+        return value
+    while value and _text_w(font, value + "…") > max_width:
+        value = value[:-1]
+    return value + "…" if value else "…"
+
+
+def render_performance_view(
+    rec: dict[str, Any],
+    style: str = "llm",
+) -> tuple[bytes, dict[str, Any]]:
+    import hashlib
+    import io
+
+    from PIL import Image, ImageDraw
+
+    style_value = (style or "llm").strip().lower()
+    if style_value not in _VIEW_THEMES:
+        raise ToolError(
+            "invalid_argument", f"未知的 style：{style}", hint="llm / devtools"
+        )
+    theme = _VIEW_THEMES[style_value]
+    W = 1600
+    pad = 24
+    gap = 12
+    panel_w = W - 2 * pad
+    title_font = _font("bold", theme["title_size"])
+    url_font = _font("mono", theme["body_size"])
+    meta_font = _font("mono", theme["small_size"])
+    section_font = _font("bold", theme["section_size"])
+    body_font = _font("ui", theme["body_size"])
+    mono_font = _font("mono", theme["body_size"])
+    small_font = _font("mono", theme["small_size"])
+    bold_mono = _font("monobold", theme["body_size"])
+
+    vitals = rec.get("vitals") or {}
+    caps = rec.get("capabilities") or {}
+    runtime = rec.get("runtime_metrics") or {}
+    counts = rec.get("counts") or {}
+    long_tasks = rec.get("long_tasks") or []
+    resources = rec.get("resources") or []
+    shifts = rec.get("shifts") or []
+    insights = rec.get("insights") or []
+
+    header_h = 170 if style_value == "llm" else 150
+    row_h = theme["row_h"]
+
+    if style_value == "llm":
+        lt_rows = long_tasks[:12]
+    else:
+        lt_rows = sorted(long_tasks, key=lambda item: (item["start_ms"], item["token"]))[:12]
+    lt_h = 46 + max(1, len(lt_rows)) * row_h + 10
+
+    if style_value == "llm":
+        res_rows = resources[:10]
+    else:
+        res_rows = sorted(resources, key=lambda item: (item["start_ms"], item["url"]))[:10]
+    res_row_h = row_h - 6 if style_value == "llm" else row_h - 4
+    res_h = 46 + max(1, len(res_rows)) * res_row_h + 10
+
+    shift_rows = sorted(shifts, key=lambda item: (-item["score"], item["start_ms"]))[:5]
+    shift_h = 46 + max(1, len(shift_rows)) * res_row_h + 10
+
+    insight_font = _font("ui", theme["body_size"])
+    insight_line_h = theme["body_size"] + 6
+    insight_wrapped = [
+        _wrap_text(item.get("detail") or "", insight_font, panel_w - 48)
+        for item in insights
+    ]
+    insight_h = 46 + max(
+        1,
+        sum(24 + len(lines) * insight_line_h + 8 for lines in insight_wrapped),
+    ) + 8
+
+    footer_h = 28
+    H = (
+        pad
+        + header_h
+        + gap
+        + lt_h
+        + gap
+        + res_h
+        + gap
+        + shift_h
+        + gap
+        + insight_h
+        + gap
+        + footer_h
+        + pad
+    )
+    img = Image.new("RGB", (W, H), theme["bg"])
+    draw = ImageDraw.Draw(img)
+
+    def panel(x0: float, y0: float, x1: float, y1: float) -> None:
+        draw.rounded_rectangle(
+            [x0, y0, x1, y1], radius=8, fill=theme["panel"], outline=theme["border"], width=1
+        )
+
+    def put(x: float, y: float, text: str, font: Any, fill: Any) -> None:
+        draw.text((x, y), text, font=font, fill=fill)
+
+    def put_right(right_x: float, y: float, text: str, font: Any, fill: Any) -> None:
+        draw.text((right_x - _text_w(font, text), y), text, font=font, fill=fill)
+
+    # Header
+    y = pad
+    panel(pad, y, W - pad, y + header_h)
+    put(pad + 20, y + 14, _fit_text(f"Performance recording {rec.get('recording_id')} [{rec.get('mode')}]", title_font, panel_w - 220), title_font, theme["text"])
+    put_right(W - pad - 20, y + 18, f"range={_fmt(rec.get('range_ms'))}ms", mono_font, theme["muted"])
+    put(pad + 20, y + 52, _fit_text(f"{rec.get('title') or ''} — {rec.get('url') or 'n/a'}", url_font, panel_w - 40), url_font, theme["muted"])
+    chips = [
+        f"fcp={_fmt(vitals.get('fcp_ms'))}ms",
+        f"lcp={_fmt(vitals.get('lcp_ms'))}ms",
+        f"cls={_fmt(vitals.get('cls'), 3)}",
+        f"ttfb={_fmt(vitals.get('ttfb_ms'))}ms",
+        f"dcl={_fmt(vitals.get('dom_content_loaded_ms'))}ms",
+        f"load={_fmt(vitals.get('load_ms'))}ms",
+    ]
+    chip_font = _font("monobold", theme["body_size"])
+    cx = pad + 20
+    cy = y + 88
+    for chip in chips:
+        cw = _text_w(chip_font, chip) + 20
+        if cx + cw > W - pad - 20:
+            break
+        draw.rounded_rectangle([cx, cy, cx + cw, cy + 30], radius=6, fill=theme["chip"], outline=theme["border"])
+        put(cx + 10, cy + 6, chip, chip_font, theme["text"])
+        cx += cw + 8
+    runtime_parts = []
+    for key in ("script_ms", "layout_ms", "recalc_style_ms", "task_ms", "nodes", "event_listeners", "js_heap_used_mb"):
+        if key in runtime:
+            unit = "ms" if key.endswith("_ms") else ("MB" if key.endswith("_mb") else "")
+            runtime_parts.append(f"{key}={_fmt(runtime[key])}{unit}")
+    put(pad + 20, y + 130, _fit_text("runtime: " + (" ".join(runtime_parts) if runtime_parts else "n/a"), small_font, panel_w - 40), small_font, theme["muted"])
+
+    # Long tasks
+    y += header_h + gap
+    panel(pad, y, W - pad, y + lt_h)
+    put(pad + 20, y + 12, f"Long tasks (top-level blocking work) — count={counts.get('long_tasks', 0)}", section_font, theme["text"])
+    if lt_rows:
+        max_dur = max(item["dur_ms"] for item in lt_rows) or 1.0
+        bar_x = pad + 86
+        bar_max = 420
+        row_y = y + 46
+        for index, item in enumerate(lt_rows):
+            if index % 2 == 1:
+                draw.rectangle([pad + 8, row_y, W - pad - 8, row_y + row_h], fill=theme["chip"])
+            put(pad + 22, row_y + (row_h - theme["body_size"]) / 2 - 1, item["token"], bold_mono, theme["longtask"])
+            bar_w = max(4.0, bar_max * item["dur_ms"] / max_dur)
+            by = row_y + (row_h - 14) / 2
+            draw.rounded_rectangle([bar_x, by, bar_x + bar_max, by + 14], radius=4, fill=theme["chip"])
+            draw.rounded_rectangle([bar_x, by, bar_x + bar_w, by + 14], radius=4, fill=theme["longtask"])
+            label = (
+                f"dur={_fmt(item['dur_ms'])}ms blocking={_fmt(item['blocking_ms'])}ms "
+                f"start={_fmt(item['start_ms'])}ms src={_container_src(item)}"
+            )
+            put(bar_x + bar_max + 16, row_y + (row_h - theme["body_size"]) / 2 - 1, _fit_text(label, mono_font, W - pad - 22 - (bar_x + bar_max + 16)), mono_font, theme["text"])
+            row_y += row_h
+    else:
+        put(pad + 22, y + 52, "No long tasks captured (>=50ms).", body_font, theme["muted"])
+
+    # Resources
+    y += lt_h + gap
+    panel(pad, y, W - pad, y + res_h)
+    put(pad + 20, y + 12, f"Resources (top by duration) — count={counts.get('resources', 0)}", section_font, theme["text"])
+    if res_rows:
+        row_y = y + 46
+        for index, item in enumerate(res_rows):
+            if index % 2 == 1:
+                draw.rectangle([pad + 8, row_y, W - pad - 8, row_y + res_row_h], fill=theme["chip"])
+            put(pad + 22, row_y + (res_row_h - theme["small_size"]) / 2, item["token"], bold_mono, theme["resource"])
+            short_url = item["url"]
+            if "://" in short_url:
+                short_url = short_url.split("://", 1)[1]
+            label = _fit_text(short_url, mono_font, 640)
+            put(pad + 86, row_y + (res_row_h - theme["body_size"]) / 2 - 1, label, mono_font, theme["text"])
+            meta_text = (
+                f"dur={_fmt(item['dur_ms'])}ms xfer={_fmt(item['transfer_kb'])}KB "
+                f"wait={_fmt(item.get('wait_ms', 0.0))}ms "
+                f"{'3p ' if item.get('third_party') is True else ''}"
+                f"{item['domain'] or 'n/a'}"
+            )
+            put(pad + 760, row_y + (res_row_h - theme["small_size"]) / 2, _fit_text(meta_text, small_font, W - pad - 22 - (pad + 760)), small_font, theme["muted"])
+            row_y += res_row_h
+    else:
+        put(pad + 22, y + 52, "No resource timing entries captured.", body_font, theme["muted"])
+
+    # Shifts
+    y += res_h + gap
+    panel(pad, y, W - pad, y + shift_h)
+    put(pad + 20, y + 12, f"Layout shifts — count={counts.get('shifts', 0)} cls={_fmt(vitals.get('cls'), 3)}", section_font, theme["text"])
+    if shift_rows:
+        row_y = y + 46
+        for index, item in enumerate(shift_rows):
+            if index % 2 == 1:
+                draw.rectangle([pad + 8, row_y, W - pad - 8, row_y + res_row_h], fill=theme["chip"])
+            put(pad + 22, row_y + (res_row_h - theme["small_size"]) / 2, item["token"], bold_mono, theme["shift"])
+            label = (
+                f"score={_fmt(item['score'], 3)} start={_fmt(item['start_ms'])}ms "
+                f"element={_element_of_shift(item) or 'n/a'}"
+                + (" (recent input, not counted)" if item.get("had_recent_input") else "")
+            )
+            put(pad + 90, row_y + (res_row_h - theme["small_size"]) / 2, _fit_text(label, small_font, panel_w - 120), small_font, theme["text"])
+            row_y += res_row_h
+    else:
+        put(pad + 22, y + 52, "No layout shifts captured.", body_font, theme["muted"])
+
+    # Insights
+    y += shift_h + gap
+    panel(pad, y, W - pad, y + insight_h)
+    put(pad + 20, y + 12, "Insights (derived facts)", section_font, theme["text"])
+    row_y = y + 46
+    if insights:
+        for item, lines in zip(insights, insight_wrapped):
+            put(pad + 22, row_y, item["token"], bold_mono, theme["insight"])
+            put(pad + 70, row_y - 1, item.get("title") or item.get("code") or "", body_font, theme["text"])
+            row_y += 24
+            for line in lines:
+                put(pad + 70, row_y, line, insight_font, theme["muted"])
+                row_y += insight_line_h
+            row_y += 8
+    else:
+        put(pad + 22, y + 52, "No insights for this recording.", body_font, theme["muted"])
+
+    # Footer
+    y += insight_h + gap
+    footer = (
+        f"tokens scoped to {rec.get('recording_id')} · exact values via performance_summary/items/detail · "
+        f"style={style_value} · capabilities partial={'on' if caps.get('partial') else 'off'}"
+    )
+    put(pad + 4, y, _fit_text(footer, small_font, panel_w), small_font, theme["muted"])
+
+    buffer = io.BytesIO()
+    img.save(buffer, format="PNG")
+    data = buffer.getvalue()
+    meta = {
+        "recording_id": rec.get("recording_id"),
+        "style": style_value,
+        "mime_type": "image/png",
+        "width": W,
+        "height": H,
+        "bytes": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "summary": render_summary(rec),
+        "legend": {
+            "long_tasks": [
+                {
+                    "token": item["token"],
+                    "start_ms": item["start_ms"],
+                    "dur_ms": item["dur_ms"],
+                    "blocking_ms": item["blocking_ms"],
+                    "container_src": _container_src(item),
+                }
+                for item in lt_rows
+            ],
+            "resources": [
+                {
+                    "token": item["token"],
+                    "url": item["url"],
+                    "domain": item["domain"],
+                    "dur_ms": item["dur_ms"],
+                    "transfer_kb": item["transfer_kb"],
+                    "wait_ms": item.get("wait_ms", 0.0),
+                    "third_party": item["third_party"],
+                }
+                for item in res_rows
+            ],
+            "shifts": [
+                {
+                    "token": item["token"],
+                    "score": item["score"],
+                    "start_ms": item["start_ms"],
+                    "element": _element_of_shift(item),
+                    "had_recent_input": item.get("had_recent_input"),
+                }
+                for item in shift_rows
+            ],
+            "insights": [
+                {"token": item["token"], "code": item.get("code"), "title": item.get("title")}
+                for item in insights
+            ],
+        },
+        "note": "Image is a visual supplement for pattern recognition; use summary/items/detail for exact values.",
+    }
+    return data, meta
