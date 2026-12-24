@@ -5,6 +5,8 @@ import json
 import os
 import re
 import time
+from collections import OrderedDict
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +26,12 @@ from .actions import (
 from .config import MODE_ORDER
 from .errors import ToolError
 from .logs import LogCollector, remote_text
+from .performance import (
+    COLLECTOR_JS,
+    MAX_RECORDINGS,
+    build_recording,
+    normalize_cdp_metrics,
+)
 from .snapshot import (
     count_interactive_nodes,
     render_snapshot,
@@ -526,6 +534,8 @@ class BrowserBackend:
         self._dialog_info: dict[str, Any] | None = None
         self._logs_unavailable = False
         self._cdp_tasks: set[Any] = set()
+        self._perf_recordings: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._perf_seq = 0
 
     def open(self) -> str:
         if self.browser_path and not Path(self.browser_path).exists():
@@ -1418,6 +1428,231 @@ class BrowserBackend:
             "settle": settle_info,
             "timed_out": timed_out,
         }
+
+    def _perf_register_new_document(self, js_source: str) -> str | None:
+        try:
+            if self._cdp is not None:
+                from mycdp import page as cdp_page
+
+                identifier = self._cdp.loop.run_until_complete(
+                    self._cdp.page.send(
+                        cdp_page.add_script_to_evaluate_on_new_document(source=js_source)
+                    )
+                )
+                return str(identifier) if identifier else None
+            if self._driver is not None:
+                result = self._driver.execute_cdp_cmd(
+                    "Page.addScriptToEvaluateOnNewDocument", {"source": js_source}
+                )
+                if isinstance(result, dict) and result.get("identifier"):
+                    return str(result["identifier"])
+        except Exception:
+            return None
+        return None
+
+    def _perf_remove_new_document(self, identifier: str | None) -> None:
+        if not identifier:
+            return
+        try:
+            if self._cdp is not None:
+                from mycdp import page as cdp_page
+
+                ident: Any = identifier
+                try:
+                    ident = cdp_page.ScriptIdentifier(identifier)
+                except Exception:
+                    pass
+                self._cdp.loop.run_until_complete(
+                    self._cdp.page.send(
+                        cdp_page.remove_script_to_evaluate_on_new_document(ident)
+                    )
+                )
+            elif self._driver is not None:
+                self._driver.execute_cdp_cmd(
+                    "Page.removeScriptToEvaluateOnNewDocument",
+                    {"identifier": identifier},
+                )
+        except Exception:
+            pass
+
+    def _perf_collector_installed(self) -> bool:
+        try:
+            return bool(
+                self.execute_script(
+                    "(() => !!(window.__selsnapPerf && typeof window.__selsnapPerf.dump === 'function'))()"
+                )
+            )
+        except Exception:
+            return False
+
+    def _perf_dump_collector(self) -> Any:
+        try:
+            return self.execute_script(
+                "(() => (window.__selsnapPerf && typeof window.__selsnapPerf.dump === 'function') "
+                "? window.__selsnapPerf.dump() : null)()"
+            )
+        except Exception as exc:
+            raise ToolError(
+                "performance_failed",
+                f"读取性能采集结果失败：{type(exc).__name__}: {str(exc)[:200]}",
+                hint="页面可能已跳转或关闭；稍后重试",
+            ) from exc
+
+    def _perf_cdp_metrics(self) -> dict[str, Any]:
+        raw: dict[str, Any] = {}
+        try:
+            if self._cdp is not None:
+                from mycdp import performance as cdp_performance
+
+                self._cdp.loop.run_until_complete(
+                    self._cdp.page.send(cdp_performance.enable())
+                )
+                result = self._cdp.loop.run_until_complete(
+                    self._cdp.page.send(cdp_performance.get_metrics())
+                )
+                metrics = getattr(result, "metrics", result)
+                for item in metrics or []:
+                    name = getattr(item, "name", None)
+                    value = getattr(item, "value", None)
+                    if name is None and isinstance(item, dict):
+                        name = item.get("name")
+                        value = item.get("value")
+                    if name is not None:
+                        raw[str(name)] = value
+            elif self._driver is not None:
+                self._driver.execute_cdp_cmd("Performance.enable", {})
+                data = self._driver.execute_cdp_cmd("Performance.getMetrics", {})
+                if isinstance(data, dict):
+                    for item in data.get("metrics") or []:
+                        if isinstance(item, dict) and item.get("name") is not None:
+                            raw[str(item["name"])] = item.get("value")
+        except Exception:
+            return {}
+        return normalize_cdp_metrics(raw)
+
+    def performance_record(
+        self,
+        mode: str = "reload",
+        duration_ms: float = 1000.0,
+        wait_until: str = "load",
+    ) -> dict[str, Any]:
+        mode_value = (mode or "reload").strip().lower()
+        if mode_value not in ("reload", "collect"):
+            raise ToolError(
+                "invalid_argument",
+                f"未知的性能采集模式：{mode}",
+                hint="reload（刷新并录制）或 collect（当前页面观察）",
+            )
+        try:
+            duration = float(duration_ms)
+        except (TypeError, ValueError) as exc:
+            raise ToolError("invalid_argument", "duration_ms 必须是数字") from exc
+        if duration < 100 or duration > 30000:
+            raise ToolError("invalid_argument", "duration_ms 必须在 100..30000 之间")
+        wait_value = (wait_until or "load").strip().lower()
+        if wait_value not in ("load", "domcontentloaded", "networkidle", "render", "none"):
+            raise ToolError(
+                "invalid_argument",
+                f"未知的 wait_until：{wait_until}",
+                hint="load / domcontentloaded / networkidle / render / none",
+            )
+        if self.has_dialog():
+            raise ToolError(
+                "dialog_open",
+                "页面上有未处理的对话框，无法录制性能",
+                hint="先用 dialog 工具 accept/dismiss 处理对话框",
+            )
+
+        raw_caps: dict[str, Any] = {
+            "early_injection": False,
+            "wait_timed_out": False,
+            "cdp_metrics": False,
+        }
+        diagnostics: list[str] = []
+        script_id: str | None = None
+        try:
+            if mode_value == "reload":
+                script_id = self._perf_register_new_document(COLLECTOR_JS)
+                self.reload()
+                wait = self.wait_until(
+                    wait_value,
+                    timeout=min(float(self.page_load_timeout or 30.0), 30.0),
+                    min_nodes=0,
+                )
+                if wait.get("timed_out"):
+                    raw_caps["wait_timed_out"] = True
+                    diagnostics.append("wait_until_timeout")
+                installed = self._perf_collector_installed()
+                if script_id is not None and installed:
+                    raw_caps["early_injection"] = True
+                if not installed:
+                    self.execute_script(COLLECTOR_JS)
+                    diagnostics.append("collector_injected_after_load")
+            else:
+                self.execute_script(COLLECTOR_JS)
+            time.sleep(duration / 1000.0)
+            raw = self._perf_dump_collector()
+        except ToolError:
+            raise
+        except Exception as exc:
+            raise ToolError(
+                "performance_failed",
+                f"性能采集失败：{type(exc).__name__}: {str(exc)[:200]}",
+                hint="确认页面已加载且浏览器仍可操作",
+            ) from exc
+        finally:
+            if script_id is not None:
+                self._perf_remove_new_document(script_id)
+        if not isinstance(raw, dict):
+            raise ToolError(
+                "performance_failed",
+                "采集器未返回有效结果",
+                hint='页面可能已跳转或采集脚本被阻止；可重试 performance_record(mode="collect")',
+            )
+        metrics = self._perf_cdp_metrics()
+        raw_caps["cdp_metrics"] = bool(metrics)
+        if not metrics:
+            diagnostics.append("cdp_metrics_unavailable")
+        raw["metrics"] = metrics
+        raw_caps_js = raw.get("capabilities") if isinstance(raw.get("capabilities"), dict) else {}
+        raw["capabilities"] = {**raw_caps_js, **raw_caps}
+        raw_diag = raw.get("diagnostics") if isinstance(raw.get("diagnostics"), list) else []
+        raw["diagnostics"] = list(raw_diag) + diagnostics
+        self._perf_seq += 1
+        recording_id = f"r{self._perf_seq}"
+        rec = build_recording(
+            raw,
+            mode=mode_value,
+            recording_id=recording_id,
+            created_at=datetime.now(timezone.utc).isoformat(),
+        )
+        self._perf_recordings[recording_id] = rec
+        while len(self._perf_recordings) > MAX_RECORDINGS:
+            self._perf_recordings.popitem(last=False)
+        return rec
+
+    def performance_get(self, recording_id: str | None = None) -> dict[str, Any]:
+        if not self._perf_recordings:
+            raise ToolError(
+                "recording_not_found",
+                "当前会话尚无性能录制",
+                hint='先调用 performance_record(session, mode="reload" 或 "collect")',
+            )
+        if recording_id is None:
+            return list(self._perf_recordings.values())[-1]
+        key = str(recording_id).strip()
+        rec = self._perf_recordings.get(key)
+        if rec is None:
+            raise ToolError(
+                "recording_not_found",
+                f"找不到 recording：{recording_id}",
+                hint=f"仅保留最近 {MAX_RECORDINGS} 个 recording；请重新调用 performance_record",
+                details={
+                    "recording_id": key,
+                    "available": list(self._perf_recordings.keys()),
+                },
+            )
+        return rec
 
     def snapshot(
         self,

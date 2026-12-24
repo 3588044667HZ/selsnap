@@ -49,6 +49,12 @@ from .js_eval import (
     validate_timeout,
 )
 from .maintenance import cleanup_orphans
+from .performance import (
+    detail as performance_detail_view,
+    diff_recordings,
+    query_items as query_performance_items,
+    summary_payload as performance_summary_payload,
+)
 from .screenshots import capture_screenshot
 from .sessions import SessionActor, SessionRegistry
 from .snapshot import snapshot_diagnostics, validate_snapshot_mode
@@ -1385,6 +1391,181 @@ def wait_for_response(
         }
 
     return _guarded_session(session, run)
+
+
+@_tool()
+def performance_record(
+    session: str,
+    mode: str = "reload",
+    duration_ms: float = 1000.0,
+    wait_until: str = "load",
+) -> dict:
+    """录制一段页面性能数据并返回紧凑摘要（P0：PerformanceObserver + 可选 CDP 指标）。
+
+    返回 recording_id、文本 summary、vitals、长任务/资源/偏移/insights 的 token；
+    用 performance_items / performance_detail / performance_diff 下钻或对比。
+    mode="reload" 会刷新当前页面（先注入采集器再 reload）；mode="collect" 在当前页面观察 duration_ms。
+
+    Args:
+        session: 会话名
+        mode: reload（刷新并录制）或 collect（在当前页面观察）
+        duration_ms: 采集窗口 100..30000 毫秒（reload 模式在页面等待完成后继续观察）
+        wait_until: reload 模式等待策略：load / domcontentloaded / networkidle / render / none
+    """
+    def run() -> dict[str, Any]:
+        settings = _get_settings()
+        actor = _get_actor(session, "write")
+        mode_value = (mode or "reload").strip().lower()
+        if mode_value not in ("reload", "collect"):
+            return ToolError(
+                "invalid_argument", f"未知的 mode：{mode}", hint="reload / collect"
+            ).to_payload()
+        if (
+            isinstance(duration_ms, bool)
+            or not isinstance(duration_ms, (int, float))
+            or not 100 <= float(duration_ms) <= 30000
+        ):
+            return ToolError(
+                "invalid_argument", "duration_ms 必须在 100..30000 之间"
+            ).to_payload()
+        wait_value = (wait_until or "load").strip().lower()
+        if wait_value not in ("load", "domcontentloaded", "networkidle", "render", "none"):
+            return ToolError(
+                "invalid_argument",
+                f"未知的 wait_until：{wait_until}",
+                hint="load / domcontentloaded / networkidle / render / none",
+            ).to_payload()
+
+        def op() -> dict[str, Any]:
+            return actor.backend.performance_record(
+                mode=mode_value,
+                duration_ms=float(duration_ms),
+                wait_until=wait_value,
+            )
+
+        call_timeout = max(
+            float(settings.command_timeout),
+            float(settings.page_load_timeout) + float(duration_ms) / 1000.0 + 20.0,
+        )
+        rec = actor.call(op, timeout=call_timeout)
+        return {"ok": True, "session": session, **performance_summary_payload(rec)}
+
+    return _guarded(run)
+
+
+@_tool()
+def performance_summary(session: str, recording_id: str | None = None) -> dict:
+    """返回指定（缺省最新）性能录制的文本摘要与 token 索引。
+
+    Args:
+        session: 会话名
+        recording_id: 可选 recording_id（如 r1）；缺省使用最新 recording
+    """
+    def run() -> dict[str, Any]:
+        actor = _get_actor(session, "read")
+
+        def op() -> dict[str, Any]:
+            rec = actor.backend.performance_get(recording_id)
+            return performance_summary_payload(rec)
+
+        return {"ok": True, "session": session, **actor.call(op)}
+
+    return _guarded(run)
+
+
+@_tool()
+def performance_items(
+    session: str,
+    recording_id: str | None = None,
+    kind: str = "longtask",
+    sort: str = "duration",
+    limit: int = 20,
+    min_ms: float | None = None,
+    url_contains: str | None = None,
+    third_party: bool | None = None,
+) -> dict:
+    """按 token 列出长任务/资源/布局偏移/insights（支持排序、过滤、limit）。
+
+    Args:
+        session: 会话名
+        recording_id: 可选 recording_id；缺省使用最新 recording
+        kind: longtask（默认）/ resource / shift / insight
+        sort: duration（默认，耗时/分数降序）或 start（开始时间升序）
+        limit: 1..100
+        min_ms: 最小耗时（longtask/resource 按 dur_ms；shift 按 score*1000）
+        url_contains: 资源 URL 子串过滤（大小写不敏感，仅 resource）
+        third_party: 仅返回第三方/非第三方资源（仅 resource）
+    """
+    def run() -> dict[str, Any]:
+        actor = _get_actor(session, "read")
+
+        def op() -> dict[str, Any]:
+            rec = actor.backend.performance_get(recording_id)
+            return query_performance_items(
+                rec,
+                kind=kind,
+                sort=sort,
+                limit=limit,
+                min_ms=min_ms,
+                url_contains=url_contains,
+                third_party=third_party,
+            )
+
+        return {"ok": True, "session": session, **actor.call(op)}
+
+    return _guarded(run)
+
+
+@_tool()
+def performance_detail(
+    session: str,
+    ref: str,
+    recording_id: str | None = None,
+) -> dict:
+    """按 token 下钻性能实体（长任务/资源/布局偏移/insight）。
+
+    Args:
+        session: 会话名
+        ref: token，形如 t12 / n3 / l1 / i2（可带方括号）
+        recording_id: 可选 recording_id；缺省使用最新 recording
+    """
+    def run() -> dict[str, Any]:
+        actor = _get_actor(session, "read")
+
+        def op() -> dict[str, Any]:
+            rec = actor.backend.performance_get(recording_id)
+            return performance_detail_view(rec, ref)
+
+        return {"ok": True, "session": session, **actor.call(op)}
+
+    return _guarded(run)
+
+
+@_tool()
+def performance_diff(session: str, before: str, after: str) -> dict:
+    """对比两次性能录制，返回指标/长任务/资源/偏移/insights 的 delta 与证据 token。
+
+    Args:
+        session: 会话名
+        before: 基线 recording_id（如 r1）
+        after: 对比 recording_id（如 r2）
+    """
+    if not str(before or "").strip() or not str(after or "").strip():
+        return ToolError(
+            "invalid_argument", "before 与 after 必须是 recording_id"
+        ).to_payload()
+
+    def run() -> dict[str, Any]:
+        actor = _get_actor(session, "read")
+
+        def op() -> dict[str, Any]:
+            before_rec = actor.backend.performance_get(str(before).strip())
+            after_rec = actor.backend.performance_get(str(after).strip())
+            return diff_recordings(before_rec, after_rec)
+
+        return {"ok": True, "session": session, **actor.call(op)}
+
+    return _guarded(run)
 
 
 @_tool()

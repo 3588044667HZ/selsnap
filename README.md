@@ -12,7 +12,7 @@
 
 selsnap 把 SeleniumBase 浏览器自动化包装成 MCP 服务。agent 不需要读原始 HTML 或截图，而是拿到一份裁剪后的**语义文本快照**：每个可交互元素带稳定 `ref`，页面带 `doc_id`，导航后自动返回快照。
 
-> 状态：**M3 进行中（dev tools 第三批）**：渲染等待、元素信息、selector/text 查询、条件等待、截图增强、console/network 日志、受控 js_eval、history/viewport、profile、extract、上传下载、tabs、cookies、wait_for_response、PDF 已可用；DOM 兜底快照、受控表单 fill/form_state、导航 partial、CDP 响应体采集、auto_dialog 已加入；iframe/shadow 完善、CAPTCHA、超时重启与 MCP resources 仍在路线图中，暂不适合生产环境。
+> 状态：**M3 进行中（dev tools 第三批）**：渲染等待、元素信息、selector/text 查询、条件等待、截图增强、console/network 日志、受控 js_eval、history/viewport、profile、extract、上传下载、tabs、cookies、wait_for_response、PDF 已可用；DOM 兜底快照、受控表单 fill/form_state、导航 partial、CDP 响应体采集、auto_dialog、performance P0（record/summary/items/detail/diff）已加入；iframe/shadow 完善、CAPTCHA、超时重启与 MCP resources 仍在路线图中，暂不适合生产环境。
 
 ## 为什么是 selsnap
 
@@ -61,6 +61,7 @@ selsnap 把 SeleniumBase 浏览器自动化包装成 MCP 服务。agent 不需�
 - text 定位：`query` / `element_info` / `wait_for` 支持 `kind=text` 或 `text=资料范围`（去空白、大小写不敏感，排除 script/style）
 - `console_logs`：standard/uc 走 browser+performance 日志，CDP 走 Runtime/Log 事件；支持 level/text/limit/clear
 - `network_logs`：method/url/status/ms/mime/error；4xx/5xx 可附带脱敏/截断的响应体与响应头（响应体仅 CDP 模式采集），支持 URL 过滤、limit、clear
+- `performance_*`（P0）：`performance_record/summary/items/detail/diff`；用 PerformanceObserver 采集 FCP/LCP/CLS、长任务、资源、布局偏移，并在可用时合并 CDP 运行时指标；返回文本摘要与 recording 作用域 token（`tN`/`nN`/`lN`/`iN`），支持下钻与前后 diff；完整 trace/调用栈与性能图在 P1（见 `docs/performance-spec.md`）
 - `js_eval`：默认 `readonly`，可配 `off|readonly|full`；JSON 序列化、大小上限、脚本超时；readonly 做静态写操作拦截（非安全边界）
 - 导航：`reload` / `back` / `forward` 返回快照与 challenge；`viewport(width,height)` 返回实际 innerWidth/innerHeight
 - profile：`session_open(profile="xxx")` 串行复用登录态；同 profile 不允许并发，owner 文件限制跨 agent 复用；Chrome `--restore-last-session` 保留 session cookie/localStorage，服务重启后重开同 profile 可恢复登录
@@ -99,6 +100,11 @@ selsnap 把 SeleniumBase 浏览器自动化包装成 MCP 服务。agent 不需�
 | `print_to_pdf(session, landscape=False, …)` | 生成 PDF |
 | `console_logs(session, level=None, text_contains=None, limit=100, clear=False)` | 返回浏览器 console 日志 |
 | `network_logs(session, url_contains=None, limit=100, clear=False, include_body=True, include_headers=False)` | 返回网络请求概览；4xx/5xx 可带脱敏/截断响应体（CDP）与响应头 |
+| `performance_record(session, mode="reload", duration_ms=1000, wait_until="load")` | 录制性能（`reload` 刷新页并录制 / `collect` 观察当前页）；返回 `recording_id`、文本摘要与 token |
+| `performance_summary(session, recording_id=None)` | 返回指定/最新 recording 的 Web Vitals、长任务、资源、偏移、insights 文本摘要 |
+| `performance_items(session, recording_id=None, kind="longtask", sort="duration", limit=20, min_ms=None, url_contains=None, third_party=None)` | 列出带 token 的长任务/资源/偏移/insights，支持排序与过滤 |
+| `performance_detail(session, ref, recording_id=None)` | 按 token 下钻：字段、归因、时间占比、关联 insights |
+| `performance_diff(session, before, after)` | 对比两次 recording 的指标/长任务/资源/偏移 delta 与证据 token |
 | `js_eval(session, expression, await_promise=False, timeout=5, max_chars=8192)` | 受控执行 JS 表达式 |
 | `screenshot(session, ref=None, full_page=False, annotate=False, clip=None, format="png", …)` | 返回图像、hash 与元数据 |
 | `click(session, ref, button="left", count=1, full=False, settle_timeout=None)` | 点击元素；原生点击失败/被遮挡时自动 JS 兜底 |
