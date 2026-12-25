@@ -6,6 +6,7 @@ import hashlib
 import inspect
 import json
 import logging
+import math
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -401,10 +402,16 @@ def _validate_cookies(cookies: Any) -> list[dict[str, Any]]:
 
 
 def _artifact_file(actor: SessionActor, prefix: str, extension: str) -> Path:
+    return _planned_artifact_file(_get_settings(), actor.name, prefix, extension)
+
+
+def _planned_artifact_file(
+    settings: Settings, session: str, prefix: str, extension: str
+) -> Path:
     now = time.time()
     stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
     millis = int((now % 1) * 1000)
-    directory = Path(_get_settings().artifact_dir) / actor.name
+    directory = Path(settings.artifact_dir) / session
     directory.mkdir(parents=True, exist_ok=True)
     return directory / f"{prefix}-{stamp}-{millis:03d}.{extension}"
 
@@ -497,6 +504,9 @@ def session_open(
     auto_escalate: bool = False,
     profile: str | None = None,
     auto_dialog: str = "off",
+    cdp_url: str | None = None,
+    target_url_contains: str | None = None,
+    target_title_contains: str | None = None,
 ) -> dict:
     """打开（或复用）一个浏览器会话。
 
@@ -507,6 +517,9 @@ def session_open(
         auto_escalate: 导航遇到挑战页时是否自动升级到更强模式
         profile: 可选持久 profile 名；同 profile 串行复用登录态
         auto_dialog: 原生对话框自动处理：off（默认）/ accept / dismiss
+        cdp_url: 附加已有 CDP 目标（仅 mode='cdp'，仅本机回环地址），如 http://127.0.0.1:9222 或 ws://127.0.0.1:9222/devtools/page/<id>；不启动新浏览器
+        target_url_contains: 可选，按 URL 子串筛选 CDP page 目标
+        target_title_contains: 可选，按标题子串筛选 CDP page 目标
     """
     return _guarded(
         lambda: {
@@ -519,6 +532,9 @@ def session_open(
                 auto_escalate=auto_escalate,
                 profile=profile,
                 auto_dialog=auto_dialog,
+                cdp_url=cdp_url,
+                target_url_contains=target_url_contains,
+                target_title_contains=target_title_contains,
             ),
         }
     )
@@ -1814,6 +1830,161 @@ def performance_trace(
             float(settings.page_load_timeout) + float(duration_ms) / 1000.0 + 25.0,
         )
         return {"ok": True, "session": session, **actor.call(op, timeout=call_timeout)}
+
+    return _guarded(run)
+
+
+@_tool()
+def performance_cold_start(
+    session: str,
+    executable: str,
+    args: list[str] | None = None,
+    cwd: str | None = None,
+    env: dict[str, str] | None = None,
+    target_url_contains: str | None = None,
+    target_title_contains: str | None = None,
+    wait_until: str = "load",
+    duration_ms: float = 1500.0,
+    trace: bool = True,
+    keep_open: bool = False,
+) -> dict:
+    """启动 Electron/Chromium 应用并采集真实冷启动（首次文档 + 启动 trace）。
+
+    由 selsnap 启动应用并自动附加 `--remote-debugging-port`，读取首次文档的
+    buffered vitals/navigation/resources 与 CDP metrics；`trace=True` 时通过
+    Chromium `--trace-startup` 采集从进程启动开始的 trace 并写入 artifact。
+    不是 attach 后的 renderer reload。
+
+    Args:
+        session: 新会话名（不能与现有会话重名）
+        executable: Electron/Chromium 可执行文件路径（如 LibrePen.exe）
+        args: 传给应用的启动参数（如 app 目录）
+        cwd: 可选工作目录
+        env: 可选额外环境变量（仅字符串键值对；不会回显到结果）
+        target_url_contains: 可选，按 URL 子串筛选首个 page 目标
+        target_title_contains: 可选，按标题子串筛选首个 page 目标
+        wait_until: 首窗等待策略：load（默认）/ domcontentloaded / networkidle / render / none
+        duration_ms: 页面就绪后的额外观察窗口 0..30000 毫秒
+        trace: 是否采集启动 trace（默认 True；--trace-startup 会带来一定启动开销）
+        keep_open: 采集后是否保留会话/应用进程（默认 False，采集完自动关闭并结束进程）
+    """
+    duration_value = duration_ms
+    if (
+        isinstance(duration_value, bool)
+        or not isinstance(duration_value, (int, float))
+        or not 0 <= float(duration_value) <= 30000
+    ):
+        return ToolError(
+            "invalid_argument", "duration_ms 必须在 0..30000 之间"
+        ).to_payload()
+    wait_value = (wait_until or "load").strip().lower()
+    if wait_value not in (
+        "load",
+        "domcontentloaded",
+        "networkidle",
+        "render",
+        "none",
+    ):
+        return ToolError(
+            "invalid_argument",
+            f"未知的 wait_until：{wait_until}",
+            hint="load / domcontentloaded / networkidle / render / none",
+        ).to_payload()
+    if not isinstance(executable, str) or not executable.strip():
+        return ToolError("invalid_argument", "executable 不能为空").to_payload()
+    if args is not None and (
+        not isinstance(args, list) or not all(isinstance(item, str) for item in args)
+    ):
+        return ToolError("invalid_argument", "args 必须是字符串数组").to_payload()
+    if cwd is not None and not isinstance(cwd, str):
+        return ToolError("invalid_argument", "cwd 必须是字符串").to_payload()
+    if env is not None and (
+        not isinstance(env, dict)
+        or not all(
+            isinstance(key, str) and isinstance(value, str)
+            for key, value in env.items()
+        )
+    ):
+        return ToolError("invalid_argument", "env 必须是字符串键值对").to_payload()
+    if not isinstance(trace, bool) or not isinstance(keep_open, bool):
+        return ToolError(
+            "invalid_argument", "trace 与 keep_open 必须是布尔值"
+        ).to_payload()
+
+    def run() -> dict[str, Any]:
+        settings = _get_settings()
+        registry = _get_registry()
+        agent = _agent()
+        session_name = registry._validate_name(session)
+        if registry.peek(session_name) is not None:
+            raise ToolError(
+                "invalid_argument",
+                f"会话 {session_name} 已存在；冷启动需要新会话名",
+                hint="换一个会话名，或先 session_close 现有会话",
+            )
+        trace_path: Path | None = None
+        trace_duration_s = 0
+        if trace:
+            trace_duration_s = max(
+                1,
+                min(60, int(math.ceil((float(duration_value) + 1500.0) / 1000.0))),
+            )
+            trace_path = _planned_artifact_file(
+                settings, session_name, "cold-start-trace", "json"
+            )
+        registry.open(
+            session_name,
+            "cdp",
+            None,
+            agent=agent,
+            auto_dialog="off",
+            target_url_contains=target_url_contains,
+            target_title_contains=target_title_contains,
+            launch_executable=executable.strip(),
+            launch_args=list(args or []),
+            launch_cwd=(cwd or "").strip() or None,
+            launch_env=dict(env or {}),
+            launch_trace_path=str(trace_path) if trace_path is not None else None,
+            launch_trace_duration_s=trace_duration_s,
+        )
+        actor = registry.get(session_name, agent, "write")
+
+        def op() -> dict[str, Any]:
+            return actor.backend.performance_cold_start(
+                duration_ms=float(duration_value),
+                wait_until=wait_value,
+            )
+
+        call_timeout = max(
+            float(settings.command_timeout),
+            float(settings.page_load_timeout) + float(duration_value) / 1000.0 + 35.0,
+        )
+        try:
+            payload = actor.call(op, timeout=call_timeout)
+        except BaseException:
+            if not keep_open:
+                try:
+                    registry.close(session_name, agent)
+                except Exception:
+                    pass
+            raise
+        rec = payload.get("recording") or {}
+        cold_start = payload.get("cold_start") or {}
+        result: dict[str, Any] = {
+            "ok": True,
+            "session": session_name,
+            "keep_open": bool(keep_open),
+            **performance_summary_payload(rec),
+            "cold_start": cold_start,
+        }
+        if not keep_open:
+            try:
+                registry.close(session_name, agent)
+                result["session_closed"] = True
+            except Exception as exc:
+                result["session_closed"] = False
+                result["close_error"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+        return result
 
     return _guarded(run)
 

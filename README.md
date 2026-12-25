@@ -12,7 +12,7 @@
 
 selsnap 把 SeleniumBase 浏览器自动化包装成 MCP 服务。agent 不需要读原始 HTML 或截图，而是拿到一份裁剪后的**语义文本快照**：每个可交互元素带稳定 `ref`，页面带 `doc_id`，导航后自动返回快照。
 
-> 状态：**M3 进行中（dev tools 第三批）**：渲染等待、元素信息、selector/text 查询、条件等待、截图增强、console/network 日志、受控 js_eval、history/viewport、profile、extract、上传下载、tabs、cookies、wait_for_response、PDF 已可用；DOM 兜底快照、受控表单 fill/form_state、导航 partial、CDP 响应体采集、auto_dialog、performance P0+P1（record/summary/items/detail/diff/view/network_timing/coverage/start/stop/trace）已加入；iframe/shadow 完善、CAPTCHA、超时重启与 MCP resources 仍在路线图中，暂不适合生产环境。
+> 状态：**M3 进行中（dev tools 第三批）**：渲染等待、元素信息、selector/text 查询、条件等待、截图增强、console/network 日志、受控 js_eval、history/viewport、profile、extract、上传下载、tabs、cookies、wait_for_response、PDF 已可用；DOM 兜底快照、受控表单 fill/form_state、导航 partial、CDP 响应体采集、auto_dialog、performance P0+P1（record/summary/items/detail/diff/view/network_timing/coverage/start/stop/trace）、附加已有 CDP/Electron 目标（`cdp_url`）、启动 Electron 冷启动采集（`performance_cold_start`，含 `--trace-startup` trace 与 `file://` coverage）已加入；iframe/shadow 完善、CAPTCHA、超时重启与 MCP resources 仍在路线图中，暂不适合生产环境。
 
 ## 为什么是 selsnap
 
@@ -35,6 +35,9 @@ selsnap 把 SeleniumBase 浏览器自动化包装成 MCP 服务。agent 不需�
 - 会话 ACL：owner、`read` / `write` / `revoke` 共享、TTL、越权返回 `forbidden`
 - 审计 JSONL：时间、agent、owner、工具、脱敏参数、耗时、结果、URL、`doc_id`
 - 三种浏览器后端：`standard`、`uc`、`cdp`；每会话独立持久 profile
+- 附加已有 CDP 目标：`session_open(mode="cdp", cdp_url="http://127.0.0.1:9222", target_url_contains=...)` 可接入已带 `--remote-debugging-port` 启动的 Chromium/Electron（如 LibrePen），不启动新浏览器；支持只读 / 写操作、性能工具、coverage、trace 与日志；`session_close` 只断开连接，不关闭外部应用
+- 真实 Electron 冷启动：`performance_cold_start(session, executable, args=[...], ...)` 由 selsnap 启动应用并自动附加 `--remote-debugging-port`，采集首次文档的 buffered vitals/navigation/resources、CDP metrics，以及 `--trace-startup` 从进程启动写入 artifact 的 trace；`cold_start.trace.timeline` 提供 trace 推导的 DCL/load 与启动期主线程长任务（含 EvaluateScript/Layout 归因）；默认采集完关闭会话与进程，`keep_open=True` 可保留检查
+- 真实 bundle coverage：`coverage` 的 JS 统计包含 `http(s)://`、`file://` 与 inline 脚本；CSS 通过 `CSS.StyleSheetAdded` 补齐 stylesheet URL（`file://` 外部样式可识别），可量化 Electron `file://` bundle 的 used/unused
 - `navigate` 自动返回页面快照 + 挑战检测；`auto_escalate` 可自动升级模式
 - 语义快照：稳定 ref、`doc_id`、节点/字符预算、可见性与 `aria-hidden` 过滤、开放 Shadow DOM 遍历、iframe 占位
 - DOM 兜底快照：`snapshot(mode="auto"|"semantic"|"dom")`；`auto` 在语义节点为 0 时自动回退到 DOM，收集按钮/链接/输入框/`[role]`/`[tabindex]`/`[contenteditable]`/`cursor:pointer`/`onclick` 与文本块，并返回 `mode`、`interactive_count`
@@ -76,7 +79,7 @@ selsnap 把 SeleniumBase 浏览器自动化包装成 MCP 服务。agent 不需�
 
 | 工具 | 说明 |
 |---|---|
-| `session_open(name, mode="standard", headless=None, auto_escalate=False, profile=None, auto_dialog="off")` | 打开或复用会话；`mode` 为 `standard` / `uc` / `cdp`；`auto_dialog` 为 off / accept / dismiss |
+| `session_open(name, mode="standard", headless=None, auto_escalate=False, profile=None, auto_dialog="off", cdp_url=None, target_url_contains=None, target_title_contains=None)` | 打开或复用会话；`mode` 为 `standard` / `uc` / `cdp`；`auto_dialog` 为 off / accept / dismiss；`cdp_url` 附加已有 CDP 目标（仅 `mode="cdp"`、仅本机回环地址，支持 `http://host:port` 或 `ws://host:port/devtools/page/<id>`），`target_*_contains` 用于在多个 page 目标中筛选 |
 | `session_attach(name)` | 附加到已存在的会话（挂起会话自动恢复） |
 | `session_list()` | 列出当前 agent 可见的会话 |
 | `session_close(name)` | 关闭会话并释放浏览器（仅 owner） |
@@ -107,9 +110,10 @@ selsnap 把 SeleniumBase 浏览器自动化包装成 MCP 服务。agent 不需�
 | `performance_diff(session, before, after)` | 对比两次 recording 的指标/长任务/资源/偏移 delta 与证据 token |
 | `performance_view(session, recording_id=None, style="llm")` | 返回 MCP 图像（LLM 优化布局；可选 `devtools` 风格）+ token 图例/摘要；精确数值仍用 summary/items/detail |
 | `network_timing(session, recording_id=None, url_contains=None, limit=20, sort="duration", min_ms=None, third_party=None)` | 返回资源时间分解：DNS/connect/TLS/等待 TTFB/下载 + protocol/delivery_type |
-| `coverage(session, kind="js"\|"css", duration_ms=500, wait_until="load")` | 刷新页面后测量未使用 JS/CSS（CDP Coverage），返回总/已用/未用字节与 `[sN]` token 条目 |
+| `coverage(session, kind="js"\|"css", duration_ms=500, wait_until="load")` | 刷新页面后测量未使用 JS/CSS（CDP Coverage），支持 `file://` Electron bundle 与 CSS URL，返回总/已用/未用字节与 `[sN]` token 条目 |
 | `performance_start(session)` / `performance_stop(session)` | 交互式录制：在操作序列开始/结束时调用；`stop` 返回与 `performance_record` 同结构的 recording（mode=interactive，runtime 计数为增量） |
 | `performance_trace(session, mode="reload", duration_ms=1000, wait_until="load")` | 仅 cdp：采集原始 CDP trace 写入 artifact，返回事件计数与 top_events 摘要（调用栈映射待后续） |
+| `performance_cold_start(session, executable, args=None, cwd=None, env=None, target_url_contains=None, target_title_contains=None, wait_until="load", duration_ms=1500, trace=True, keep_open=False)` | 启动 Electron/Chromium 并采集真实冷启动首次文档指标与启动 trace；默认结束后关闭会话/进程 |
 | `js_eval(session, expression, await_promise=False, timeout=5, max_chars=8192)` | 受控执行 JS 表达式 |
 | `screenshot(session, ref=None, full_page=False, annotate=False, clip=None, format="png", …)` | 返回图像、hash 与元数据 |
 | `click(session, ref, button="left", count=1, full=False, settle_timeout=None)` | 点击元素；原生点击失败/被遮挡时自动 JS 兜底 |
@@ -328,6 +332,8 @@ python scripts/smoke_m6.py
 ## 已知限制
 
 - `wait_until=domcontentloaded` 受当前 `pageLoadStrategy=normal` 限制，只能 best-effort
+- 附加已有 CDP 目标（`cdp_url`）：仅支持 `mode="cdp"` 与本机回环地址（127.0.0.1 / localhost / ::1）；目标应用启动时需带 `--remote-debugging-port`；DevTools 已连接同一 target 时可能抢占调试会话；多窗口时建议传 `target_url_contains` / `target_title_contains`；附加会话不占用 profile 与浏览器池、不随空闲挂起，`session_close` 只 detach 不关闭外部应用；`performance_record(mode="reload")` / `coverage` 会刷新当前附加页面
+- 冷启动（`performance_cold_start`）：`trace=True` 使用 Chromium `--trace-startup`，会带来一定启动开销；页面侧 vitals/navigation/resources 来自首次文档的 buffered timeline，attach 较晚时未缓冲的事件或 Electron 未提供的 paint/LCP 可能为 null（`cold_start.diagnostics` 会标记）；启动期主线程长任务以 `cold_start.trace.timeline.long_tasks` 为准；默认 `keep_open=False` 会在采集后结束自有进程，`keep_open=True` 时需 `session_close` 才会结束进程；仅支持 cdp 模式与本机启动
 - `js_eval` readonly 只是静态黑名单，不是安全边界；不可信页面建议 `--js-eval off`
 - `console_logs` 在 standard/uc 下带 “URL 行号「文本」” 前缀；`network_logs` 只返回已收到响应的请求
 - profile 跨 agent 复用需删除 `var/profiles/<profile>.owner`；服务重启后会话对象不保留，需用同 name/profile 重新 `session_open`

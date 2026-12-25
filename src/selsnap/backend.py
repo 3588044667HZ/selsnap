@@ -518,6 +518,15 @@ class BrowserBackend:
         capture_logs: bool = True,
         restore_session: bool = True,
         auto_dialog: str = "off",
+        cdp_url: str | None = None,
+        target_url_contains: str | None = None,
+        target_title_contains: str | None = None,
+        launch_executable: str | None = None,
+        launch_args: list[str] | None = None,
+        launch_cwd: str | None = None,
+        launch_env: dict[str, str] | None = None,
+        launch_trace_path: str | None = None,
+        launch_trace_duration_s: int = 0,
     ) -> None:
         self.mode = mode
         self.browser_path = browser_path
@@ -533,6 +542,21 @@ class BrowserBackend:
         self.browser_version = ""
         self._driver = None
         self._cdp = None
+        self.cdp_url = (cdp_url or "").strip() or None
+        self.target_url_contains = target_url_contains
+        self.target_title_contains = target_title_contains
+        self.cdp_target: dict[str, Any] | None = None
+        self._cdp_attached = False
+        self.launch_executable = (launch_executable or "").strip() or None
+        self.launch_args = [str(item) for item in (launch_args or [])]
+        self.launch_cwd = launch_cwd
+        self.launch_env = {str(k): str(v) for k, v in (launch_env or {}).items()}
+        self.launch_trace_path = launch_trace_path
+        self.launch_trace_duration_s = max(0, int(launch_trace_duration_s or 0))
+        self.launch_info: dict[str, Any] | None = None
+        self._owned_process: Any = None
+        self._launch_monotonic: float | None = None
+        self._cold_collector_script_id: str | None = None
         self._dialog_open = False
         self._dialog_info: dict[str, Any] | None = None
         self._logs_unavailable = False
@@ -542,6 +566,16 @@ class BrowserBackend:
         self._perf_live: dict[str, Any] | None = None
 
     def open(self) -> str:
+        if self.launch_executable:
+            if self.cdp_url:
+                raise ToolError(
+                    "invalid_argument",
+                    "cdp_url 与 launch_executable 不能同时使用",
+                    hint="附加已有目标用 cdp_url；冷启动用 launch_executable",
+                )
+            return self._open_cdp_launch()
+        if self.cdp_url:
+            return self._open_cdp_attached()
         if self.browser_path and not Path(self.browser_path).exists():
             raise ToolError(
                 "browser_launch_failed",
@@ -623,6 +657,346 @@ class BrowserBackend:
                 hint="检查浏览器路径、driver 版本与 headless 配置",
             ) from exc
         return self.browser_version
+
+    def _cleanup_cdp_attach(self, driver: Any, loop: Any) -> None:
+        cdp = self._cdp
+        stop = getattr(driver, "stop", None)
+        if cdp is not None:
+            try:
+                cdp.quit()
+            except Exception:
+                try:
+                    if callable(stop):
+                        stop()
+                except Exception:
+                    pass
+        else:
+            try:
+                if callable(stop):
+                    stop()
+            except Exception:
+                pass
+        self._cdp = None
+        self._cdp_attached = False
+        self.cdp_target = None
+        try:
+            if loop is not None and not loop.is_closed():
+                loop.close()
+        except Exception:
+            pass
+
+    def _terminate_owned_process(self) -> None:
+        proc = self._owned_process
+        self._owned_process = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is not None:
+                return
+        except Exception:
+            return
+        try:
+            import subprocess
+
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            else:
+                proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                if proc.poll() is None:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=2)
+                    except Exception:
+                        pass
+        except Exception:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+            except Exception:
+                pass
+
+    def _open_cdp_launch(self) -> str:
+        import json as _json
+        import subprocess
+        import urllib.request
+
+        from .cdp_attach import parse_cdp_url, select_target
+        from .cold_start import build_launch_command, pick_free_port
+
+        exe_path = Path(str(self.launch_executable))
+        if not exe_path.is_absolute() and self.launch_cwd:
+            exe_path = Path(self.launch_cwd) / exe_path
+        if not exe_path.is_file():
+            raise ToolError(
+                "cdp_launch_failed",
+                f"启动应用不存在：{self.launch_executable}",
+                hint="检查 executable 路径（如 LibrePen.exe）",
+                details={"executable": str(self.launch_executable)},
+            )
+        if self.launch_cwd and not Path(self.launch_cwd).is_dir():
+            raise ToolError(
+                "invalid_argument", f"启动工作目录不存在：{self.launch_cwd}"
+            )
+        port = pick_free_port()
+        trace_path = (
+            self.launch_trace_path
+            if (self.launch_trace_path and self.launch_trace_duration_s > 0)
+            else None
+        )
+        if trace_path:
+            try:
+                Path(trace_path).parent.mkdir(parents=True, exist_ok=True)
+                Path(trace_path).unlink(missing_ok=True)
+            except OSError as exc:
+                raise ToolError(
+                    "cdp_launch_failed",
+                    f"无法准备启动 trace 文件：{type(exc).__name__}: {exc}",
+                    details={"trace_path": str(trace_path)},
+                ) from exc
+        command = build_launch_command(
+            str(exe_path),
+            self.launch_args,
+            port,
+            trace_path=trace_path,
+            trace_duration_s=self.launch_trace_duration_s,
+        )
+        env = os.environ.copy()
+        if self.launch_env:
+            env.update(self.launch_env)
+        launched_at = datetime.now(timezone.utc).isoformat()
+        t0 = time.monotonic()
+        try:
+            proc = subprocess.Popen(
+                command,
+                cwd=self.launch_cwd or None,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception as exc:
+            raise ToolError(
+                "cdp_launch_failed",
+                f"启动应用失败：{type(exc).__name__}: {str(exc)[:200]}",
+                hint="检查 executable 路径与 args",
+                details={"executable": str(exe_path)},
+            ) from exc
+        self._owned_process = proc
+        self._launch_monotonic = t0
+        base_url = f"http://127.0.0.1:{port}"
+        timeout = max(10.0, min(float(self.page_load_timeout or 30.0), 60.0))
+        deadline = time.monotonic() + timeout
+
+        def _fetch(path: str) -> Any:
+            with urllib.request.urlopen(f"{base_url}{path}", timeout=0.5) as response:
+                return _json.load(response)
+
+        def _fail(message: str, hint: str, details: dict[str, Any] | None = None) -> None:
+            self._terminate_owned_process()
+            self._launch_monotonic = None
+            payload = {"port": port, "executable": str(exe_path)}
+            if details:
+                payload.update(details)
+            raise ToolError("cdp_launch_failed", message, hint=hint, details=payload)
+
+        version: Any = None
+        cdp_ready_at: float | None = None
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                _fail(
+                    f"应用在 CDP 就绪前退出（exit code {proc.returncode}）",
+                    "确认应用可独立启动，且启动参数正确",
+                )
+            try:
+                version = _fetch("/json/version")
+                cdp_ready_at = time.monotonic()
+                break
+            except Exception:
+                time.sleep(0.02)
+        if not version or cdp_ready_at is None:
+            _fail(
+                f"等待应用远程调试端口超时（{timeout:.0f}s，port={port}）",
+                "确认 Electron/Chromium 接受 --remote-debugging-port 且能正常启动",
+            )
+
+        endpoint = parse_cdp_url(base_url)
+        target_info: dict[str, Any] | None = None
+        target_ready_at: float | None = None
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                _fail(
+                    f"应用在页面目标就绪前退出（exit code {proc.returncode}）",
+                    "确认应用能正常创建窗口；可查看应用自身日志",
+                )
+            try:
+                targets = list(_fetch("/json/list") or [])
+            except Exception:
+                targets = []
+            try:
+                _, target_info = select_target(
+                    targets,
+                    endpoint,
+                    target_url_contains=self.target_url_contains,
+                    target_title_contains=self.target_title_contains,
+                )
+                target_ready_at = time.monotonic()
+                break
+            except ToolError as exc:
+                if exc.code == "cdp_target_not_found":
+                    time.sleep(0.02)
+                    continue
+                self._terminate_owned_process()
+                self._launch_monotonic = None
+                raise
+            except Exception:
+                time.sleep(0.02)
+        if target_info is None or target_ready_at is None:
+            _fail(
+                f"等待应用页面目标超时（{timeout:.0f}s）",
+                "确认应用已打开窗口；多窗口时传 target_url_contains / target_title_contains",
+            )
+
+        previous_cdp_url = self.cdp_url
+        attach_error: Exception | None = None
+        try:
+            self.cdp_url = base_url
+            self.browser_version = self._open_cdp_attached()
+        except Exception as exc:
+            attach_error = exc
+            raise
+        finally:
+            self.cdp_url = previous_cdp_url
+            if attach_error is not None:
+                self._terminate_owned_process()
+                self._launch_monotonic = None
+        attached_at = time.monotonic()
+
+        try:
+            self._cold_collector_script_id = self._perf_register_new_document(COLLECTOR_JS)
+        except Exception:
+            self._cold_collector_script_id = None
+        try:
+            self.execute_script(COLLECTOR_JS)
+        except Exception:
+            pass
+        try:
+            ready_state = str(self.execute_script("document.readyState") or "")
+        except Exception:
+            ready_state = ""
+        self.launch_info = {
+            "owned_process": True,
+            "pid": proc.pid,
+            "port": port,
+            "cdp_url": base_url,
+            "executable": str(exe_path),
+            "args": list(self.launch_args),
+            "cwd": self.launch_cwd,
+            "trace_enabled": bool(trace_path),
+            "trace_path": trace_path,
+            "trace_duration_s": self.launch_trace_duration_s if trace_path else 0,
+            "launched_at": launched_at,
+            "spawn_to_cdp_ready_ms": round((cdp_ready_at - t0) * 1000.0, 1),
+            "spawn_to_target_ready_ms": round((target_ready_at - t0) * 1000.0, 1),
+            "spawn_to_attached_ms": round((attached_at - t0) * 1000.0, 1),
+            "ready_state_at_attach": ready_state,
+            "target": dict(self.cdp_target or target_info),
+        }
+        return self.browser_version
+
+    def _open_cdp_attached(self) -> str:
+        import asyncio
+
+        from seleniumbase import sb_cdp
+        from seleniumbase.undetected.cdp_driver import cdp_util
+
+        from .cdp_attach import parse_cdp_url, select_target
+
+        endpoint = parse_cdp_url(self.cdp_url)
+        loop = asyncio.new_event_loop()
+        try:
+            driver = cdp_util.start_sync(
+                host=endpoint.host, port=endpoint.port, loop=loop
+            )
+        except Exception as exc:
+            try:
+                loop.close()
+            except Exception:
+                pass
+            raise ToolError(
+                "cdp_attach_failed",
+                f"附加 CDP 目标失败（{endpoint.host}:{endpoint.port}）："
+                f"{type(exc).__name__}: {str(exc)[:200]}",
+                hint="确认目标应用已用 --remote-debugging-port 启动，且没有被其他 DevTools 连接占用",
+                details={"cdp_url": self.cdp_url},
+            ) from exc
+        try:
+            tabs = list(driver.tabs or [])
+            if not tabs:
+                try:
+                    loop.run_until_complete(driver.update_targets())
+                except Exception:
+                    pass
+                tabs = list(driver.tabs or [])
+            selected_tab, info = select_target(
+                tabs,
+                endpoint,
+                target_url_contains=self.target_url_contains,
+                target_title_contains=self.target_title_contains,
+            )
+        except ToolError:
+            self._cleanup_cdp_attach(driver, loop)
+            raise
+        except Exception as exc:
+            self._cleanup_cdp_attach(driver, loop)
+            raise ToolError(
+                "cdp_attach_failed",
+                f"附加 CDP 目标失败（{endpoint.host}:{endpoint.port}）："
+                f"{type(exc).__name__}: {str(exc)[:200]}",
+                hint="确认目标应用已用 --remote-debugging-port 启动，且没有被其他 DevTools 连接占用",
+                details={"cdp_url": self.cdp_url},
+            ) from exc
+        try:
+            cdp = sb_cdp.CDPMethods(loop, selected_tab, driver)
+            try:
+                driver.page = selected_tab
+            except Exception:
+                pass
+            self._cdp = cdp
+            self._cdp_attached = True
+            self.cdp_target = {
+                **info,
+                "host": endpoint.host,
+                "port": endpoint.port,
+                "cdp_url": self.cdp_url,
+            }
+            self._install_cdp_dialog_handlers()
+            if self.capture_logs:
+                self._install_cdp_log_handlers()
+            self._downloads_enabled = False
+            self.browser_version = self._cdp_version()
+            return self.browser_version
+        except ToolError:
+            self._cleanup_cdp_attach(driver, loop)
+            raise
+        except Exception as exc:
+            self._cleanup_cdp_attach(driver, loop)
+            raise ToolError(
+                "cdp_attach_failed",
+                f"附加 CDP 目标失败（{endpoint.host}:{endpoint.port}）："
+                f"{type(exc).__name__}: {str(exc)[:200]}",
+                hint="确认目标应用已用 --remote-debugging-port 启动，且没有被其他 DevTools 连接占用",
+                details={"cdp_url": self.cdp_url},
+            ) from exc
 
     def _configure_downloads(self) -> None:
         if not self.download_dir:
@@ -1655,6 +2029,168 @@ class BrowserBackend:
             self._perf_recordings.popitem(last=False)
         return rec
 
+    def performance_cold_start(
+        self,
+        duration_ms: float = 1500.0,
+        wait_until: str = "load",
+    ) -> dict[str, Any]:
+        if not self.launch_info:
+            raise ToolError(
+                "invalid_argument",
+                "当前会话不是冷启动会话",
+                hint="使用 performance_cold_start 启动应用并采集，而不是附加已有会话",
+            )
+        try:
+            duration = float(duration_ms)
+        except (TypeError, ValueError) as exc:
+            raise ToolError("invalid_argument", "duration_ms 必须是数字") from exc
+        if duration < 0 or duration > 30000:
+            raise ToolError("invalid_argument", "duration_ms 必须在 0..30000 之间")
+        wait_value = (wait_until or "load").strip().lower()
+        if wait_value not in (
+            "load",
+            "domcontentloaded",
+            "networkidle",
+            "render",
+            "none",
+        ):
+            raise ToolError(
+                "invalid_argument",
+                f"未知的 wait_until：{wait_until}",
+                hint="load / domcontentloaded / networkidle / render / none",
+            )
+        if self.has_dialog():
+            raise ToolError(
+                "dialog_open",
+                "页面上有未处理的对话框，无法完成冷启动采集",
+                hint="先用 dialog 工具 accept/dismiss 处理对话框",
+            )
+        diagnostics: list[str] = []
+        raw_caps: dict[str, Any] = {
+            "early_injection": False,
+            "wait_timed_out": False,
+            "cdp_metrics": False,
+        }
+        wait_info = self.wait_until(
+            wait_value,
+            timeout=min(float(self.page_load_timeout or 30.0), 30.0),
+            min_nodes=0,
+        )
+        wait_done_at = time.monotonic()
+        wait_timed_out = bool(wait_info.get("timed_out"))
+        if wait_timed_out:
+            raw_caps["wait_timed_out"] = True
+            diagnostics.append("wait_until_timeout")
+        if duration > 0:
+            time.sleep(duration / 1000.0)
+        raw: Any = None
+        try:
+            raw = self._perf_dump_collector()
+        except Exception:
+            raw = None
+        if not isinstance(raw, dict):
+            self.execute_script(COLLECTOR_JS)
+            time.sleep(0.15)
+            raw = self._perf_dump_collector()
+        script_id = self._cold_collector_script_id
+        self._cold_collector_script_id = None
+        if script_id:
+            self._perf_remove_new_document(script_id)
+        if not isinstance(raw, dict):
+            raise ToolError(
+                "performance_failed",
+                "冷启动采集器未返回有效结果",
+                hint="页面可能已跳转或已关闭；确认应用首窗正常加载",
+            )
+        ready_at_attach = str(self.launch_info.get("ready_state_at_attach") or "")
+        if ready_at_attach == "loading":
+            raw_caps["early_injection"] = True
+        metrics = self._perf_cdp_metrics()
+        raw_caps["cdp_metrics"] = bool(metrics)
+        if not metrics:
+            diagnostics.append("cdp_metrics_unavailable")
+        raw["metrics"] = metrics
+        raw_js_caps = raw.get("capabilities") if isinstance(raw.get("capabilities"), dict) else {}
+        raw["capabilities"] = {**raw_js_caps, **raw_caps}
+        raw_diag = raw.get("diagnostics") if isinstance(raw.get("diagnostics"), list) else []
+        raw["diagnostics"] = list(raw_diag) + diagnostics + ["cold_start_initial_document"]
+
+        cold_diagnostics: list[str] = []
+        trace_info: dict[str, Any] | None = None
+        trace_path = self.launch_info.get("trace_path")
+        if trace_path:
+            from .cold_start import (
+                STARTUP_TRACE_WAIT_SECONDS,
+                summarize_startup_trace_file,
+            )
+
+            deadline = time.monotonic() + STARTUP_TRACE_WAIT_SECONDS
+            last_error = ""
+            while True:
+                try:
+                    trace_info = summarize_startup_trace_file(str(trace_path))
+                    break
+                except Exception as exc:
+                    last_error = f"{type(exc).__name__}: {str(exc)[:120]}"
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.1)
+            if trace_info is None:
+                trace_info = {
+                    "available": False,
+                    "path": str(trace_path),
+                    "error": last_error,
+                }
+                cold_diagnostics.append("startup_trace_unavailable")
+            else:
+                trace_info["duration_s"] = int(
+                    self.launch_info.get("trace_duration_s") or 0
+                )
+                cold_diagnostics.append("startup_trace_enabled_overhead")
+        if ready_at_attach == "complete":
+            cold_diagnostics.append("attached_after_document_complete")
+        if wait_timed_out:
+            cold_diagnostics.append("wait_until_timeout")
+
+        self._perf_seq += 1
+        recording_id = f"r{self._perf_seq}"
+        rec = build_recording(
+            raw,
+            mode="cold_start",
+            recording_id=recording_id,
+            created_at=datetime.now(timezone.utc).isoformat(),
+        )
+        self._perf_recordings[recording_id] = rec
+        while len(self._perf_recordings) > MAX_RECORDINGS:
+            self._perf_recordings.popitem(last=False)
+        vitals = rec.get("vitals") or {}
+        if vitals.get("fcp_ms") is None and vitals.get("lcp_ms") is None:
+            cold_diagnostics.append("paint_timing_unavailable")
+        collected_at = time.monotonic()
+        launch = dict(self.launch_info)
+        t0 = self._launch_monotonic
+        timings = {
+            "spawn_to_cdp_ready_ms": launch.get("spawn_to_cdp_ready_ms"),
+            "spawn_to_target_ready_ms": launch.get("spawn_to_target_ready_ms"),
+            "spawn_to_attached_ms": launch.get("spawn_to_attached_ms"),
+            "spawn_to_load_ready_ms": (
+                round((wait_done_at - t0) * 1000.0, 1) if t0 is not None else None
+            ),
+            "spawn_to_collected_ms": (
+                round((collected_at - t0) * 1000.0, 1) if t0 is not None else None
+            ),
+        }
+        return {
+            "recording": rec,
+            "cold_start": {
+                "launch": launch,
+                "timings": timings,
+                "trace": trace_info,
+                "diagnostics": list(dict.fromkeys(cold_diagnostics)),
+                "note": "首次文档的 vitals/navigation/resources 来自 buffered timeline，attach 之前未被缓冲的事件可能缺失；trace 由 Chromium --trace-startup 从进程启动采集，trace.timeline.long_tasks 为 trace 推导的启动期主线程长任务。",
+            },
+        }
+
     def performance_get(self, recording_id: str | None = None) -> dict[str, Any]:
         if not self._perf_recordings:
             raise ToolError(
@@ -1874,7 +2410,10 @@ class BrowserBackend:
                 functions = getattr(script, "functions", None) or []
             if not sid or sid in seen:
                 continue
-            if url and not (url.startswith("http://") or url.startswith("https://")):
+            lowered_url = url.lower()
+            if url and not lowered_url.startswith(
+                ("http://", "https://", "file://")
+            ):
                 continue
             seen.add(sid)
             raw_ranges: list[tuple[int, int, int]] = []
@@ -1944,12 +2483,46 @@ class BrowserBackend:
         diagnostics: list[str] = []
         usage: list[Any] = []
         texts: dict[str, str] = {}
+        sheet_headers: dict[str, dict[str, Any]] = {}
         if self._cdp is not None:
             from mycdp import css as cdp_css
             from mycdp import dom as cdp_dom
 
             loop = self._cdp.loop
             page = self._cdp.page
+
+            def on_sheet_added(event: Any) -> None:
+                try:
+                    header = event.get("header") if isinstance(event, dict) else getattr(event, "header", None)
+                    if header is None:
+                        return
+                    if isinstance(header, dict):
+                        sid = str(
+                            header.get("styleSheetId")
+                            or header.get("style_sheet_id")
+                            or ""
+                        )
+                        source_url = str(
+                            header.get("sourceURL") or header.get("source_url") or ""
+                        )
+                        is_inline = bool(
+                            header.get("isInline", header.get("is_inline", False))
+                        )
+                    else:
+                        sid = str(getattr(header, "style_sheet_id", "") or "")
+                        source_url = str(getattr(header, "source_url", "") or "")
+                        is_inline = bool(getattr(header, "is_inline", False))
+                    if sid:
+                        sheet_headers[sid] = {"url": source_url, "inline": is_inline}
+                except Exception:
+                    pass
+
+            try:
+                if hasattr(page, "enabled_domains") and cdp_css not in page.enabled_domains:
+                    page.enabled_domains.append(cdp_css)
+                page.add_handler(cdp_css.StyleSheetAdded, on_sheet_added)
+            except Exception:
+                pass
             try:
                 loop.run_until_complete(page.send(cdp_dom.enable()))
             except Exception:
@@ -1996,6 +2569,15 @@ class BrowserBackend:
                     texts[sid] = str(text or "")
                 except Exception:
                     continue
+            handlers = getattr(page, "handlers", None)
+            try:
+                if isinstance(handlers, dict):
+                    for event_type in (cdp_css.StyleSheetAdded,):
+                        entries_for_type = handlers.get(event_type, [])
+                        if on_sheet_added in entries_for_type:
+                            entries_for_type.remove(on_sheet_added)
+            except Exception:
+                pass
         elif self._driver is not None:
             try:
                 self._driver.execute_cdp_cmd("DOM.enable", {})
@@ -2054,16 +2636,20 @@ class BrowserBackend:
             if not sid or not used or start is None or end is None:
                 continue
             used_by_sheet.setdefault(sid, []).append((int(start), int(end)))
-        entries = [
-            {
-                "id": sid,
-                "url": None,
-                "source": text,
-                "used_ranges": used_by_sheet.get(sid, []),
-            }
-            for sid, text in texts.items()
-            if text
-        ]
+        entries = []
+        for sid, text in texts.items():
+            if not text:
+                continue
+            header = sheet_headers.get(sid) or {}
+            url = header.get("url") or ("(inline)" if header.get("inline") else None)
+            entries.append(
+                {
+                    "id": sid,
+                    "url": url,
+                    "source": text,
+                    "used_ranges": used_by_sheet.get(sid, []),
+                }
+            )
         return entries, diagnostics
 
     def coverage(
@@ -3126,6 +3712,26 @@ class BrowserBackend:
     def quit(self) -> None:
         self._dialog_open = False
         self._dialog_info = None
+        if self._cdp_attached:
+            cdp = self._cdp
+            loop = getattr(cdp, "loop", None)
+            if cdp is not None:
+                try:
+                    cdp.quit()
+                except Exception:
+                    pass
+            try:
+                if loop is not None and not loop.is_closed():
+                    loop.close()
+            except Exception:
+                pass
+            self._cdp = None
+            self._cdp_attached = False
+            self.cdp_target = None
+            self._cold_collector_script_id = None
+            self._terminate_owned_process()
+            self._launch_monotonic = None
+            return
         if self._driver is not None or self._cdp is not None:
             # 给 Chrome 一点时间把 localStorage / session 状态刷盘
             time.sleep(0.1)

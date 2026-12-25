@@ -1,7 +1,7 @@
 # selsnap Performance Tools 规格（P0）
 
 - 版本：0.1（2026-12-24）
-- 状态：P0 已实现；P1 已实现 `performance_view`、`network_timing`、`coverage`、`performance_start/stop`、`performance_trace`（artifact + 事件摘要；长任务调用栈映射待后续）
+- 状态：P0 已实现；P1 已实现 `performance_view`、`network_timing`、`coverage`、`performance_start/stop`、`performance_trace`（artifact + 事件摘要；长任务调用栈映射待后续）；新增 `performance_cold_start`（Electron/Chromium 真实冷启动 + `--trace-startup` trace）与 `file://` Electron coverage 支持
 - 实现位置：`src/selsnap/performance.py`、`backend.performance_record/performance_start/performance_stop/performance_trace/coverage`、server 工具、`tests/test_performance.py`；真实浏览器 standard/cdp 冒烟通过
 - 适用范围：P0 五个工具 `performance_record` / `performance_summary` / `performance_items` / `performance_detail` / `performance_diff`
 - 关联实验：`spikes/perf-vision-exp/`（Round 3–4 结论：精确数值/推导以结构化文本为主；图片仅作可选/模式识别）
@@ -245,6 +245,7 @@ capabilities: early_injection=on early=on cdp_metrics=on partial=off
   - `performance_trace(session, mode="reload"|"collect", duration_ms=1000, wait_until="load")`（**已实现，CDP-only**）：CDP Tracing 原始 trace 落 artifact，返回路径/hash/大小 + `event_count`/`top_events` 摘要；长任务到调用栈的映射仍待后续。
   - `coverage(session, kind="js"|"css", duration_ms=500, wait_until="load")`（**已实现**）：刷新页面后测量未使用字节/token（JS 用 Profiler precise coverage + Debugger.getScriptSource；CSS 用 CSS rule usage + getStyleSheetText）。
   - `performance_start(session)` / `performance_stop(session)`（**已实现**）：交互式录制，记录操作序列期间的 collector 数据；`stop` 产出 mode="interactive" 的 recording，runtime 累计指标为相对 start 的增量。
+- **P1 增补（Electron）**：`coverage` 支持 `file://` JS 与 stylesheet URL；`performance_cold_start(session, executable, args=..., trace=True, keep_open=False)` 启动应用并采集首次文档（buffered vitals/navigation/resources + CDP metrics）与 Chromium `--trace-startup` artifact；trace 解析 `blink.user_timing` 的 navigationStart/DCL/load 与主线程 ≥50ms RunTask（含 EvaluateScript/Layout 归因）作为启动期长任务。
 - **P2**：`memory_snapshot`、`audit`（Lighthouse 子集）、`frame_snapshot`（iframe）、trace 调用栈映射。
 - 注：P1 的 trace/图仍遵守“文本事实 + token 为准、artifact 落盘、不把原始 trace 塞上下文”的原则。
 
@@ -268,9 +269,18 @@ capabilities: early_injection=on early=on cdp_metrics=on partial=off
 
 - 会刷新当前页面：先启用 Profiler/Debugger（JS）或 CSS rule usage（CSS），reload + wait_until + 观察 `duration_ms`（0..30000）后采集。
 - 返回 `{kind, totals:{count,total_kb,used_kb,unused_kb,unused_pct}, count, total_items, truncated, items:[{token,id,url,total_kb,used_kb,unused_kb,unused_pct}], wait_until, duration_ms, diagnostics}`；token 为本次 coverage 结果内的 `sN`。
-- JS：只统计 http/https 与 inline 脚本（最多 120 个）；使用覆盖率区间的“最内层 count”计算 used/unused，字节数按源码 UTF-8 大小比例估算；未执行函数计为 unused。
-- CSS：按 styleSheetId 分组（最多 80 个样式表），url 可能为 null（返回 id=styleSheetId）。
+- JS：统计 `http://`、`https://`、`file://` 与 inline 脚本（最多 120 个；其它 scheme 如 `chrome-extension://` 忽略）；使用覆盖率区间的“最内层 count”计算 used/unused，字节数按源码 UTF-8 大小比例估算；未执行函数计为 unused。
+- CSS：按 styleSheetId 分组（最多 80 个样式表）；CDP 模式下通过 `CSS.StyleSheetAdded` 的 header 补齐 `url`（如 `file:///.../style.css`，inline 样式表标为 `(inline)`），standard/uc 分支 url 仍可能为 null。
 - 限制/诊断：`coverage_script_limit`、`coverage_stylesheet_limit`、`coverage_script_source_unavailable`、`coverage_script_source_partial`、`coverage_no_scripts`、`wait_until_timeout`。
+
+### `performance_cold_start(session, executable, args=None, cwd=None, env=None, target_url_contains=None, target_title_contains=None, wait_until="load", duration_ms=1500, trace=True, keep_open=False)`（P1 Electron 增补）
+
+- 仅支持 cdp 模式；session 必须是新会话名；selsnap 以 `[executable, --remote-debugging-port=<free port>, (*trace-startup flags), *args]` 启动应用，等待 `/json/version` 与匹配 page 目标后附加，不依赖外部预先启动。
+- `trace=True` 时追加 `--trace-startup --trace-startup-file=<artifact> --trace-startup-duration=<ceil((duration_ms+1500)/1000)s> --trace-startup-format=json`；trace 从进程启动开始，写入 artifact 后返回 `{available, format, event_count, truncated, top_events, timeline, artifact:{path,bytes,sha256}, duration_s}`。
+- `trace.timeline`：`{available, document_url, renderer_pid/tid, dom_content_loaded_ms, load_ms, long_task_count, long_tasks_truncated, long_tasks:[{start_ms,dur_ms,blocking_ms,attribution:[{name,dur_ms}]}]}`；长任务取自主线程 `ThreadControllerImpl::RunTask`（dur≥50ms，blocking=dur-50），与页面侧 buffered 数据互补。
+- 返回：`{ok, session, keep_open, session_closed?, ...performance_summary_payload(recording), cold_start:{launch, timings:{spawn_to_cdp_ready_ms,spawn_to_target_ready_ms,spawn_to_attached_ms,spawn_to_load_ready_ms,spawn_to_collected_ms}, trace, diagnostics, note}}`；recording mode=`cold_start`，可从 `performance_items/detail/summary` 下钻（keep_open 时）。
+- 诊断：`startup_trace_enabled_overhead`、`startup_trace_unavailable`、`attached_after_document_complete`、`paint_timing_unavailable`、`wait_until_timeout`、`collector_attached_after_document_complete`；页面 buffered 数据在 attach 过晚或 Electron 不提供 paint 条目时可能缺失，不伪造。
+- 生命周期：`launch_info.owned_process=True`；`keep_open=False`（默认）采集后自动 `session_close` 并结束自有进程/进程树；`keep_open=True` 保留会话供 snapshot/coverage 等后续操作，`session_close` 时结束进程。冷启动会话占用浏览器池许可，但不占用 profile，也不随空闲挂起；应用在就绪前退出、端口超时或目标缺失返回 `cdp_launch_failed` / `cdp_target_not_found` 并清理进程。
 
 ### `performance_start(session)` / `performance_stop(session)`（P1 已实现）
 

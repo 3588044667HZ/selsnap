@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .backend import BrowserBackend
+from .cdp_attach import normalize_target_filter, parse_cdp_url
 from .config import MODE_ORDER, VALID_MODES, Settings
 from .errors import ToolError
 from .identity import AGENT_RE
@@ -82,6 +83,15 @@ class SessionActor:
         auto_escalate: bool = False,
         profile: str | None = None,
         auto_dialog: str = "off",
+        cdp_url: str | None = None,
+        target_url_contains: str | None = None,
+        target_title_contains: str | None = None,
+        launch_executable: str | None = None,
+        launch_args: list[str] | None = None,
+        launch_cwd: str | None = None,
+        launch_env: dict[str, str] | None = None,
+        launch_trace_path: str | None = None,
+        launch_trace_duration_s: int = 0,
     ) -> None:
         self.name = name
         self.mode = mode
@@ -93,6 +103,15 @@ class SessionActor:
         self.profile_name = profile or name
         self.profile_dir = str(Path(settings.profile_root) / self.profile_name)
         self.download_dir = str(Path(settings.download_dir) / name)
+        self.cdp_url = (cdp_url or "").strip() or None
+        self.target_url_contains = target_url_contains
+        self.target_title_contains = target_title_contains
+        self.launch_executable = (launch_executable or "").strip() or None
+        self.launch_args = [str(item) for item in (launch_args or [])]
+        self.launch_cwd = launch_cwd
+        self.launch_env = {str(k): str(v) for k, v in (launch_env or {}).items()}
+        self.launch_trace_path = launch_trace_path
+        self.launch_trace_duration_s = max(0, int(launch_trace_duration_s or 0))
         self.backend = self._new_backend(mode)
         self.browser_version = ""
         self.created_at = utc_now()
@@ -114,6 +133,41 @@ class SessionActor:
         self._resume_hook: Callable[[], None] | None = None
 
     def _new_backend(self, mode: str) -> BrowserBackend:
+        if self.cdp_url:
+            return BrowserBackend(
+                mode=mode,
+                browser_path=self.settings.browser_path,
+                headless=self.headless,
+                page_load_timeout=self.settings.page_load_timeout,
+                profile_dir=self.profile_dir,
+                download_dir=self.download_dir,
+                capture_logs=self.settings.capture_logs,
+                restore_session=self.settings.restore_session,
+                auto_dialog=self.auto_dialog,
+                cdp_url=self.cdp_url,
+                target_url_contains=self.target_url_contains,
+                target_title_contains=self.target_title_contains,
+            )
+        if self.launch_executable:
+            return BrowserBackend(
+                mode=mode,
+                browser_path=self.settings.browser_path,
+                headless=self.headless,
+                page_load_timeout=self.settings.page_load_timeout,
+                profile_dir=self.profile_dir,
+                download_dir=self.download_dir,
+                capture_logs=self.settings.capture_logs,
+                restore_session=self.settings.restore_session,
+                auto_dialog=self.auto_dialog,
+                target_url_contains=self.target_url_contains,
+                target_title_contains=self.target_title_contains,
+                launch_executable=self.launch_executable,
+                launch_args=self.launch_args,
+                launch_cwd=self.launch_cwd,
+                launch_env=self.launch_env,
+                launch_trace_path=self.launch_trace_path,
+                launch_trace_duration_s=self.launch_trace_duration_s,
+            )
         return BrowserBackend(
             mode=mode,
             browser_path=self.settings.browser_path,
@@ -297,6 +351,11 @@ class SessionActor:
             "auto_dialog": self.auto_dialog,
             "profile": self.profile_name,
             "download_dir": self.download_dir,
+            "attached": bool(self.cdp_url),
+            "launched": bool(self.launch_executable),
+            "cdp_url": self.cdp_url,
+            "target": getattr(self.backend, "cdp_target", None),
+            "launch": getattr(self.backend, "launch_info", None),
         }
         if agent is None or agent == self.owner:
             payload["shared_with"] = self.grants()
@@ -384,6 +443,8 @@ class SessionActor:
         }
 
     def suspend(self, if_idle_for: float | None = None) -> bool:
+        if self.cdp_url or self.launch_executable:
+            return False
         with self._lifecycle_lock:
             if self._closed or self._suspended:
                 return False
@@ -491,6 +552,15 @@ class SessionRegistry:
         auto_escalate: bool = False,
         profile: str | None = None,
         auto_dialog: str = "off",
+        cdp_url: str | None = None,
+        target_url_contains: str | None = None,
+        target_title_contains: str | None = None,
+        launch_executable: str | None = None,
+        launch_args: list[str] | None = None,
+        launch_cwd: str | None = None,
+        launch_env: dict[str, str] | None = None,
+        launch_trace_path: str | None = None,
+        launch_trace_duration_s: int = 0,
     ) -> dict[str, Any]:
         name = self._validate_name(name)
         profile_name = (profile or name).strip()
@@ -499,6 +569,95 @@ class SessionRegistry:
                 "invalid_argument",
                 "profile 名必须是 1-64 位字母、数字、点、下划线或短横线",
             )
+        if launch_executable is not None and not isinstance(launch_executable, str):
+            raise ToolError("invalid_argument", "launch_executable 必须是字符串")
+        launch_exe = (
+            (launch_executable or "").strip() or None
+            if isinstance(launch_executable, str)
+            else None
+        )
+        launch_requested = bool(
+            launch_executable is not None
+            or launch_args is not None
+            or launch_cwd is not None
+            or launch_env is not None
+            or launch_trace_path is not None
+            or launch_trace_duration_s
+        )
+        if launch_requested:
+            if mode != "cdp":
+                raise ToolError(
+                    "invalid_argument",
+                    "启动应用冷启动需要 mode=\"cdp\"",
+                    hint='mode="cdp"',
+                )
+            if cdp_url is not None:
+                raise ToolError(
+                    "invalid_argument",
+                    "cdp_url 与 launch_executable 不能同时使用",
+                    hint="附加已有目标用 cdp_url；冷启动用 launch_executable",
+                )
+            if not launch_exe:
+                raise ToolError(
+                    "invalid_argument",
+                    "launch_executable 不能为空",
+                    hint="传入 Electron/Chromium 可执行文件路径",
+                )
+            if launch_args is not None and (
+                not isinstance(launch_args, list)
+                or not all(isinstance(item, str) for item in launch_args)
+            ):
+                raise ToolError("invalid_argument", "launch_args 必须是字符串数组")
+            if launch_cwd is not None and not isinstance(launch_cwd, str):
+                raise ToolError("invalid_argument", "launch_cwd 必须是字符串")
+            if launch_env is not None and (
+                not isinstance(launch_env, dict)
+                or not all(
+                    isinstance(key, str) and isinstance(value, str)
+                    for key, value in launch_env.items()
+                )
+            ):
+                raise ToolError("invalid_argument", "launch_env 必须是字符串键值对")
+            if launch_trace_path is not None and not isinstance(launch_trace_path, str):
+                raise ToolError("invalid_argument", "launch_trace_path 必须是字符串")
+            if isinstance(launch_trace_duration_s, bool) or not isinstance(
+                launch_trace_duration_s, int
+            ) or not 0 <= launch_trace_duration_s <= 60:
+                raise ToolError(
+                    "invalid_argument", "launch_trace_duration_s 必须是 0..60 的整数"
+                )
+        if cdp_url is not None:
+            if mode != "cdp":
+                raise ToolError(
+                    "invalid_argument",
+                    "附加已有 CDP 目标需要 mode=\"cdp\"",
+                    hint='mode="cdp"',
+                )
+            endpoint = parse_cdp_url(cdp_url)
+            cdp_url_value: str | None = endpoint.raw
+            url_filter = normalize_target_filter(
+                target_url_contains, "target_url_contains"
+            )
+            title_filter = normalize_target_filter(
+                target_title_contains, "target_title_contains"
+            )
+        elif launch_requested:
+            cdp_url_value = None
+            url_filter = normalize_target_filter(
+                target_url_contains, "target_url_contains"
+            )
+            title_filter = normalize_target_filter(
+                target_title_contains, "target_title_contains"
+            )
+        else:
+            if target_url_contains is not None or target_title_contains is not None:
+                raise ToolError(
+                    "invalid_argument",
+                    "target_url_contains / target_title_contains 需与 cdp_url 一起使用",
+                )
+            cdp_url_value = None
+            url_filter = None
+            title_filter = None
         if mode not in VALID_MODES:
             raise ToolError(
                 "invalid_mode",
@@ -521,16 +680,120 @@ class SessionRegistry:
         with self._lock:
             existing = self._sessions.get(name)
         if existing is not None:
-            if profile is not None and profile_name != existing.profile_name:
+            if launch_exe is not None:
                 raise ToolError(
                     "invalid_argument",
-                    f"会话 {name} 已使用 profile {existing.profile_name}",
+                    f"会话 {name} 已存在；冷启动需要新会话名",
+                    hint="换一个 session 名，或先 session_close 现有会话",
                 )
-            existing.require_access(agent, "write")
-            self._ensure_active(name, existing)
-            info = existing.info(agent)
-            info["reused"] = True
+            return self._reuse_existing(
+                existing, name, profile, profile_name, agent, cdp_url_value
+            )
+
+        if cdp_url_value is not None:
+            actor: SessionActor | None = None
+            with self._lock:
+                existing = self._sessions.get(name)
+                if existing is not None:
+                    return self._reuse_existing(
+                        existing, name, profile, profile_name, agent, cdp_url_value
+                    )
+                actor = SessionActor(
+                    name,
+                    mode,
+                    headless,
+                    self.settings,
+                    owner=agent,
+                    auto_escalate=auto_escalate,
+                    profile=profile_name,
+                    auto_dialog=auto_dialog,
+                    cdp_url=cdp_url_value,
+                    target_url_contains=url_filter,
+                    target_title_contains=title_filter,
+                )
+                self._sessions[name] = actor
+                actor._resume_hook = lambda: self._ensure_active(name, actor)
+
+            try:
+                actor.start()
+            except Exception as exc:
+                with self._lock:
+                    self._sessions.pop(name, None)
+                actor.close()
+                if isinstance(exc, ToolError):
+                    raise
+                raise ToolError(
+                    "cdp_attach_failed",
+                    f"会话 {name} 附加 CDP 目标失败：{type(exc).__name__}: {exc}",
+                ) from exc
+
+            info = actor.info(agent)
+            info["reused"] = False
             return info
+
+        if launch_exe is not None:
+            if not self._pool.acquire(timeout=30):
+                raise ToolError(
+                    "resource_busy",
+                    f"浏览器并发已达上限（{self.settings.pool_size}）",
+                    hint="关闭空闲会话后重试",
+                )
+            permit_owned = True
+            started = False
+            try:
+                with self._lock:
+                    existing = self._sessions.get(name)
+                    if existing is not None:
+                        self._pool.release()
+                        permit_owned = False
+                        raise ToolError(
+                            "invalid_argument",
+                            f"会话 {name} 已存在；冷启动需要新会话名",
+                            hint="换一个 session 名，或先 session_close 现有会话",
+                        )
+                    actor = SessionActor(
+                        name,
+                        mode,
+                        headless,
+                        self.settings,
+                        owner=agent,
+                        auto_escalate=auto_escalate,
+                        profile=profile_name,
+                        auto_dialog=auto_dialog,
+                        target_url_contains=url_filter,
+                        target_title_contains=title_filter,
+                        launch_executable=launch_exe,
+                        launch_args=list(launch_args or []),
+                        launch_cwd=(launch_cwd or "").strip() or None,
+                        launch_env=dict(launch_env or {}),
+                        launch_trace_path=launch_trace_path,
+                        launch_trace_duration_s=int(launch_trace_duration_s or 0),
+                    )
+                    self._sessions[name] = actor
+                    self._permit_held[name] = True
+                    actor._resume_hook = lambda: self._ensure_active(name, actor)
+
+                try:
+                    actor.start()
+                except Exception as exc:
+                    with self._lock:
+                        self._sessions.pop(name, None)
+                        self._permit_held.pop(name, None)
+                    actor.close()
+                    if isinstance(exc, ToolError):
+                        raise
+                    raise ToolError(
+                        "cdp_launch_failed",
+                        f"会话 {name} 冷启动失败：{type(exc).__name__}: {exc}",
+                    ) from exc
+
+                started = True
+                info = actor.info(agent)
+                info["reused"] = False
+                return info
+            finally:
+                if not started and permit_owned:
+                    self._pool.release()
 
         if not self._pool.acquire(timeout=30):
             raise ToolError(
@@ -548,16 +811,9 @@ class SessionRegistry:
                 if existing is not None:
                     self._pool.release()
                     permit_owned = False
-                    if profile is not None and profile_name != existing.profile_name:
-                        raise ToolError(
-                            "invalid_argument",
-                            f"会话 {name} 已使用 profile {existing.profile_name}",
-                        )
-                    existing.require_access(agent, "write")
-                    self._ensure_active(name, existing)
-                    info = existing.info(agent)
-                    info["reused"] = True
-                    return info
+                    return self._reuse_existing(
+                        existing, name, profile, profile_name, agent, cdp_url_value
+                    )
                 owner_session = self._profile_owners.get(profile_name)
                 if owner_session is not None and owner_session != name:
                     raise ToolError(
@@ -608,6 +864,43 @@ class SessionRegistry:
         finally:
             if not started and permit_owned:
                 self._pool.release()
+
+    def _reuse_existing(
+        self,
+        existing: SessionActor,
+        name: str,
+        profile: str | None,
+        profile_name: str,
+        agent: str,
+        cdp_url_value: str | None,
+    ) -> dict[str, Any]:
+        if cdp_url_value is not None:
+            if not existing.cdp_url:
+                raise ToolError(
+                    "invalid_argument",
+                    f"会话 {name} 不是附加会话，不能以 cdp_url 复用",
+                    hint="换一个会话名，或先关闭现有会话",
+                )
+            if existing.cdp_url != cdp_url_value:
+                raise ToolError(
+                    "invalid_argument",
+                    f"会话 {name} 已附加到其他 CDP 目标：{existing.cdp_url}",
+                    details={"cdp_url": existing.cdp_url},
+                )
+        if (
+            not existing.cdp_url
+            and profile is not None
+            and profile_name != existing.profile_name
+        ):
+            raise ToolError(
+                "invalid_argument",
+                f"会话 {name} 已使用 profile {existing.profile_name}",
+            )
+        existing.require_access(agent, "write")
+        self._ensure_active(name, existing)
+        info = existing.info(agent)
+        info["reused"] = True
+        return info
 
     def _ensure_active(self, name: str, actor: SessionActor) -> None:
         if not actor.suspended:
