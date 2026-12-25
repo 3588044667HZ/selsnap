@@ -12,7 +12,7 @@
 
 selsnap 把 SeleniumBase 浏览器自动化包装成 MCP 服务。agent 不需要读原始 HTML 或截图，而是拿到一份裁剪后的**语义文本快照**：每个可交互元素带稳定 `ref`，页面带 `doc_id`，导航后自动返回快照。
 
-> 状态：**M3 进行中（dev tools 第三批）**：渲染等待、元素信息、selector/text 查询、条件等待、截图增强、console/network 日志、受控 js_eval、history/viewport、profile、extract、上传下载、tabs、cookies、wait_for_response、PDF 已可用；DOM 兜底快照、受控表单 fill/form_state、导航 partial、CDP 响应体采集、auto_dialog、performance P0（record/summary/items/detail/diff）已加入；iframe/shadow 完善、CAPTCHA、超时重启与 MCP resources 仍在路线图中，暂不适合生产环境。
+> 状态：**M3 进行中（dev tools 第三批）**：渲染等待、元素信息、selector/text 查询、条件等待、截图增强、console/network 日志、受控 js_eval、history/viewport、profile、extract、上传下载、tabs、cookies、wait_for_response、PDF 已可用；DOM 兜底快照、受控表单 fill/form_state、导航 partial、CDP 响应体采集、auto_dialog、performance P0+P1（record/summary/items/detail/diff/view/network_timing/coverage/start/stop/trace）已加入；iframe/shadow 完善、CAPTCHA、超时重启与 MCP resources 仍在路线图中，暂不适合生产环境。
 
 ## 为什么是 selsnap
 
@@ -61,7 +61,7 @@ selsnap 把 SeleniumBase 浏览器自动化包装成 MCP 服务。agent 不需�
 - text 定位：`query` / `element_info` / `wait_for` 支持 `kind=text` 或 `text=资料范围`（去空白、大小写不敏感，排除 script/style）
 - `console_logs`：standard/uc 走 browser+performance 日志，CDP 走 Runtime/Log 事件；支持 level/text/limit/clear
 - `network_logs`：method/url/status/ms/mime/error；4xx/5xx 可附带脱敏/截断的响应体与响应头（响应体仅 CDP 模式采集），支持 URL 过滤、limit、clear
-- `performance_*`（P0）：`performance_record/summary/items/detail/diff`；用 PerformanceObserver 采集 FCP/LCP/CLS、长任务、资源、布局偏移，并在可用时合并 CDP 运行时指标；返回文本摘要与 recording 作用域 token（`tN`/`nN`/`lN`/`iN`），支持下钻与前后 diff；P1 已加 `performance_view`（LLM 优化图）与 `network_timing`（DNS/connect/TLS/等待/下载分解）；完整 trace/调用栈与 coverage 仍在 P1（见 `docs/performance-spec.md`）
+- `performance_*`（P0）：`performance_record/summary/items/detail/diff`；用 PerformanceObserver 采集 FCP/LCP/CLS、长任务、资源、布局偏移，并在可用时合并 CDP 运行时指标；返回文本摘要与 recording 作用域 token（`tN`/`nN`/`lN`/`iN`），支持下钻与前后 diff；P1 已加 `performance_view`（LLM 优化图）、`network_timing`（DNS/connect/TLS/等待/下载分解）、`coverage`（未用 JS/CSS）、`performance_start/stop`（交互录制）与 `performance_trace`（CDP 原始 trace artifact + 事件摘要）；长任务调用栈映射仍待后续（见 `docs/performance-spec.md`）
 - `js_eval`：默认 `readonly`，可配 `off|readonly|full`；JSON 序列化、大小上限、脚本超时；readonly 做静态写操作拦截（非安全边界）
 - 导航：`reload` / `back` / `forward` 返回快照与 challenge；`viewport(width,height)` 返回实际 innerWidth/innerHeight
 - profile：`session_open(profile="xxx")` 串行复用登录态；同 profile 不允许并发，owner 文件限制跨 agent 复用；Chrome `--restore-last-session` 保留 session cookie/localStorage，服务重启后重开同 profile 可恢复登录
@@ -107,6 +107,9 @@ selsnap 把 SeleniumBase 浏览器自动化包装成 MCP 服务。agent 不需�
 | `performance_diff(session, before, after)` | 对比两次 recording 的指标/长任务/资源/偏移 delta 与证据 token |
 | `performance_view(session, recording_id=None, style="llm")` | 返回 MCP 图像（LLM 优化布局；可选 `devtools` 风格）+ token 图例/摘要；精确数值仍用 summary/items/detail |
 | `network_timing(session, recording_id=None, url_contains=None, limit=20, sort="duration", min_ms=None, third_party=None)` | 返回资源时间分解：DNS/connect/TLS/等待 TTFB/下载 + protocol/delivery_type |
+| `coverage(session, kind="js"\|"css", duration_ms=500, wait_until="load")` | 刷新页面后测量未使用 JS/CSS（CDP Coverage），返回总/已用/未用字节与 `[sN]` token 条目 |
+| `performance_start(session)` / `performance_stop(session)` | 交互式录制：在操作序列开始/结束时调用；`stop` 返回与 `performance_record` 同结构的 recording（mode=interactive，runtime 计数为增量） |
+| `performance_trace(session, mode="reload", duration_ms=1000, wait_until="load")` | 仅 cdp：采集原始 CDP trace 写入 artifact，返回事件计数与 top_events 摘要（调用栈映射待后续） |
 | `js_eval(session, expression, await_promise=False, timeout=5, max_chars=8192)` | 受控执行 JS 表达式 |
 | `screenshot(session, ref=None, full_page=False, annotate=False, clip=None, format="png", …)` | 返回图像、hash 与元数据 |
 | `click(session, ref, button="left", count=1, full=False, settle_timeout=None)` | 点击元素；原生点击失败/被遮挡时自动 JS 兜底 |

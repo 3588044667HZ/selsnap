@@ -1,8 +1,8 @@
 # selsnap Performance Tools 规格（P0）
 
 - 版本：0.1（2026-12-24）
-- 状态：P0 已实现；P1 部分实现（`performance_view`、`network_timing`；`performance_trace`/`coverage` 待实现）
-- 实现位置：`src/selsnap/performance.py`、`backend.performance_record`、server 工具、`tests/test_performance.py`；真实浏览器 standard/cdp 冒烟通过
+- 状态：P0 已实现；P1 已实现 `performance_view`、`network_timing`、`coverage`、`performance_start/stop`、`performance_trace`（artifact + 事件摘要；长任务调用栈映射待后续）
+- 实现位置：`src/selsnap/performance.py`、`backend.performance_record/performance_start/performance_stop/performance_trace/coverage`、server 工具、`tests/test_performance.py`；真实浏览器 standard/cdp 冒烟通过
 - 适用范围：P0 五个工具 `performance_record` / `performance_summary` / `performance_items` / `performance_detail` / `performance_diff`
 - 关联实验：`spikes/perf-vision-exp/`（Round 3–4 结论：精确数值/推导以结构化文本为主；图片仅作可选/模式识别）
 
@@ -242,9 +242,10 @@ capabilities: early_injection=on early=on cdp_metrics=on partial=off
 - **P1**
   - `performance_view(session, recording_id=None, style="llm"|"devtools")`（**已实现**）：从 recording 生成 LLM 优化布局图（MCP image + token 图例/摘要）；`style="devtools"` 为深色时间线风格。按实验结论，图只作模式识别补充，不替代 summary 数值。
   - `network_timing(session, recording_id=None, url_contains=None, limit=20, sort="duration"|"start"|"wait"|"download", min_ms=None, third_party=None)`（**已实现**）：资源时间分解（DNS/connect/TLS/等待 TTFB/下载 + protocol/delivery_type）。采集器已扩展这些字段，`performance_detail(nX)` 也会返回完整字段。
-  - `performance_trace`（待实现）：CDP Tracing 原始 trace 落 artifact，返回路径/hash/大小；`performance_detail` 对长任务可按 trace 给出调用栈（`sN` token）。
-  - `coverage(session, kind="js"|"css")`（待实现）：未使用字节/token。
-- **P2**：`memory_snapshot`、`audit`（Lighthouse 子集）、`frame_snapshot`（iframe）。
+  - `performance_trace(session, mode="reload"|"collect", duration_ms=1000, wait_until="load")`（**已实现，CDP-only**）：CDP Tracing 原始 trace 落 artifact，返回路径/hash/大小 + `event_count`/`top_events` 摘要；长任务到调用栈的映射仍待后续。
+  - `coverage(session, kind="js"|"css", duration_ms=500, wait_until="load")`（**已实现**）：刷新页面后测量未使用字节/token（JS 用 Profiler precise coverage + Debugger.getScriptSource；CSS 用 CSS rule usage + getStyleSheetText）。
+  - `performance_start(session)` / `performance_stop(session)`（**已实现**）：交互式录制，记录操作序列期间的 collector 数据；`stop` 产出 mode="interactive" 的 recording，runtime 累计指标为相对 start 的增量。
+- **P2**：`memory_snapshot`、`audit`（Lighthouse 子集）、`frame_snapshot`（iframe）、trace 调用栈映射。
 - 注：P1 的 trace/图仍遵守“文本事实 + token 为准、artifact 落盘、不把原始 trace 塞上下文”的原则。
 
 ## 10.1 P1 已实现工具契约（2026-12-24 追加）
@@ -262,6 +263,27 @@ capabilities: early_injection=on early=on cdp_metrics=on partial=off
 - 返回 `{sort, limit, total_matched, count, truncated, items}`；item 字段：`token,url,domain,initiator,start_ms,dur_ms,transfer_kb,encoded_kb,decoded_kb,third_party,render_blocking,dns_ms,connect_ms,tls_ms,wait_ms,download_ms,protocol,delivery_type`。
 - 跨域且无 `Timing-Allow-Origin` 时部分 timing 字段可能为 0；`transferSize` 同理；这是浏览器限制，返回中保持真实 0 值，不伪造。
 - 错误：`invalid_argument`、`recording_not_found`。
+
+### `coverage(session, kind="js"|"css", duration_ms=500, wait_until="load")`（P1 已实现）
+
+- 会刷新当前页面：先启用 Profiler/Debugger（JS）或 CSS rule usage（CSS），reload + wait_until + 观察 `duration_ms`（0..30000）后采集。
+- 返回 `{kind, totals:{count,total_kb,used_kb,unused_kb,unused_pct}, count, total_items, truncated, items:[{token,id,url,total_kb,used_kb,unused_kb,unused_pct}], wait_until, duration_ms, diagnostics}`；token 为本次 coverage 结果内的 `sN`。
+- JS：只统计 http/https 与 inline 脚本（最多 120 个）；使用覆盖率区间的“最内层 count”计算 used/unused，字节数按源码 UTF-8 大小比例估算；未执行函数计为 unused。
+- CSS：按 styleSheetId 分组（最多 80 个样式表），url 可能为 null（返回 id=styleSheetId）。
+- 限制/诊断：`coverage_script_limit`、`coverage_stylesheet_limit`、`coverage_script_source_unavailable`、`coverage_script_source_partial`、`coverage_no_scripts`、`wait_until_timeout`。
+
+### `performance_start(session)` / `performance_stop(session)`（P1 已实现）
+
+- `performance_start`：write 权限；要求当前页面已加载；注入 collector（并注册新文档早注入，SPA 硬导航后仍可工作但会丢失跳转前事件）、记录 CDP metrics 基线；已有进行中的采集或 `performance_record` 正在使用时报 `invalid_argument`。
+- `performance_stop`：返回与 `performance_record` 相同的 summary payload；recording `mode="interactive"`；`script_ms/layout_ms/recalc_style_ms/task_ms/layout_count/recalc_style_count` 为相对 start 的增量（`diagnostics` 含 `metrics_are_deltas_since_start`）；`performance_record` 在有进行中的交互采集时报 `invalid_argument`。
+- 错误：未 start 就 stop → `invalid_argument`；页面已跳转/关闭导致 collector 丢失 → `performance_failed`。
+
+### `performance_trace(session, mode="reload"|"collect", duration_ms=1000, wait_until="load")`（P1 已实现，CDP-only）
+
+- 非 cdp 会话返回 `unsupported_action`（hint：`session_escalate(session, mode="cdp")`）。
+- CDP Tracing categories=`devtools.timeline,v8.execute,loading,blink.user_timing`，transfer_mode=ReportEvents；最多保留 400000 个事件（超出 `truncated=true`），等待 `TracingComplete` 最多 10s（`complete` 字段表示是否收到）。
+- 原始事件写入 artifact JSON（通过 `_artifact_file` 生成路径），不进入上下文；返回 `{mode, wait_until, duration_ms, wait_timed_out, complete, truncated, event_count, top_events:[{name,count,total_dur_ms}...最多10], artifact:{path,bytes,sha256}, hint}`。
+- 当前不提供长任务 token `[tN]` 到调用栈的映射，列在 P2。
 
 ## 11. 验收标准（P0）
 

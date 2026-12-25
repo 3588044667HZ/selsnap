@@ -310,32 +310,39 @@ def _dedupe(items: list[str], limit: int = 10) -> list[str]:
 def normalize_cdp_metrics(raw_metrics: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(raw_metrics, dict):
         return {}
+
+    def lookup(*names: str) -> Any:
+        for name in names:
+            if name in raw_metrics:
+                return raw_metrics[name]
+        return None
+
     out: dict[str, Any] = {}
-    mapping_ms = {
-        "scriptDuration": "script_ms",
-        "layoutDuration": "layout_ms",
-        "recalcStyleDuration": "recalc_style_ms",
-        "taskDuration": "task_ms",
-    }
-    for src, dest in mapping_ms.items():
-        value = _num(raw_metrics.get(src))
+    mapping_ms = (
+        ("script_ms", ("scriptDuration", "ScriptDuration")),
+        ("layout_ms", ("layoutDuration", "LayoutDuration")),
+        ("recalc_style_ms", ("recalcStyleDuration", "RecalcStyleDuration")),
+        ("task_ms", ("taskDuration", "TaskDuration")),
+    )
+    for dest, names in mapping_ms:
+        value = _num(lookup(*names))
         if value is not None:
             out[dest] = round(value * 1000.0, 1)
-    for src, dest in (
-        ("JSHeapUsedSize", "js_heap_used_mb"),
-        ("JSHeapTotalSize", "js_heap_total_mb"),
+    for dest, names in (
+        ("js_heap_used_mb", ("JSHeapUsedSize", "jsHeapUsedSize")),
+        ("js_heap_total_mb", ("JSHeapTotalSize", "jsHeapTotalSize")),
     ):
-        value = _num(raw_metrics.get(src))
+        value = _num(lookup(*names))
         if value is not None:
             out[dest] = round(value / 1048576.0, 1)
-    for src, dest in (
-        ("Nodes", "nodes"),
-        ("Documents", "documents"),
-        ("JSEventListeners", "event_listeners"),
-        ("LayoutCount", "layout_count"),
-        ("RecalcStyleCount", "recalc_style_count"),
+    for dest, names in (
+        ("nodes", ("Nodes", "nodes")),
+        ("documents", ("Documents", "documents")),
+        ("event_listeners", ("JSEventListeners", "jsEventListeners")),
+        ("layout_count", ("LayoutCount", "layoutCount")),
+        ("recalc_style_count", ("RecalcStyleCount", "recalcStyleCount")),
     ):
-        value = _num(raw_metrics.get(src))
+        value = _num(lookup(*names))
         if value is not None:
             out[dest] = int(round(value))
     passthrough = (
@@ -1874,3 +1881,152 @@ def render_performance_view(
         "note": "Image is a visual supplement for pattern recognition; use summary/items/detail for exact values.",
     }
     return data, meta
+
+
+def _merge_ranges(ranges: Any, total_chars: int) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    for item in ranges or []:
+        try:
+            if isinstance(item, dict):
+                start, end = item.get("start"), item.get("end")
+            else:
+                start, end = item[0], item[1]
+            left = max(0, min(int(start), total_chars))
+            right = max(0, min(int(end), total_chars))
+        except (TypeError, ValueError, IndexError):
+            continue
+        if right > left:
+            spans.append((left, right))
+    spans.sort()
+    merged: list[tuple[int, int]] = []
+    for left, right in spans:
+        if merged and left <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], right))
+        else:
+            merged.append((left, right))
+    return merged
+
+
+def resolve_used_ranges(ranges: list[tuple[int, int, int]]) -> list[tuple[int, int]]:
+    cleaned: list[tuple[int, int, int]] = []
+    for item in ranges or []:
+        try:
+            start, end, count = int(item[0]), int(item[1]), int(item[2])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if end > start:
+            cleaned.append((start, end, count))
+    if not cleaned:
+        return []
+    points = sorted({point for start, end, _ in cleaned for point in (start, end)})
+    used: list[tuple[int, int]] = []
+    for left, right in zip(points, points[1:]):
+        if right <= left:
+            continue
+        containing = [
+            (end - start, count)
+            for start, end, count in cleaned
+            if start <= left and end >= right
+        ]
+        if not containing:
+            continue
+        min_len = min(length for length, _ in containing)
+        if max(count for length, count in containing if length == min_len) > 0:
+            used.append((left, right))
+    return _merge_ranges(used, 2**62)
+
+
+def summarize_coverage(
+    kind: str,
+    entries: list[dict[str, Any]],
+    *,
+    limit: int = 20,
+) -> dict[str, Any]:
+    kind_value = (kind or "js").strip().lower()
+    if kind_value not in ("js", "css"):
+        raise ToolError("invalid_argument", f"未知的 coverage kind：{kind}", hint="js / css")
+    rows: list[dict[str, Any]] = []
+    total_all = 0
+    used_all = 0
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        source = str(entry.get("source") or "")
+        if not source:
+            continue
+        total_chars = len(source)
+        merged = _merge_ranges(entry.get("used_ranges") or [], total_chars)
+        used_chars = sum(right - left for left, right in merged)
+        total_bytes = len(source.encode("utf-8"))
+        used_bytes = int(round(total_bytes * used_chars / total_chars)) if total_chars else 0
+        used_bytes = max(0, min(total_bytes, used_bytes))
+        unused_bytes = total_bytes - used_bytes
+        total_all += total_bytes
+        used_all += used_bytes
+        rows.append(
+            {
+                "id": str(entry.get("id") or ""),
+                "url": entry.get("url") or None,
+                "total_bytes": total_bytes,
+                "used_bytes": used_bytes,
+                "unused_bytes": unused_bytes,
+                "unused_pct": (
+                    round(unused_bytes / total_bytes * 100.0, 1) if total_bytes else 0.0
+                ),
+            }
+        )
+    rows.sort(
+        key=lambda row: (
+            -row["unused_bytes"],
+            row["url"] or row["id"],
+        )
+    )
+    items = []
+    for index, row in enumerate(rows[:limit], start=1):
+        items.append(
+            {
+                "token": f"s{index}",
+                "id": row["id"],
+                "url": row["url"],
+                "total_kb": round(row["total_bytes"] / 1024.0, 1),
+                "used_kb": round(row["used_bytes"] / 1024.0, 1),
+                "unused_kb": round(row["unused_bytes"] / 1024.0, 1),
+                "unused_pct": row["unused_pct"],
+            }
+        )
+    unused_all = total_all - used_all
+    return {
+        "kind": kind_value,
+        "totals": {
+            "count": len(rows),
+            "total_kb": round(total_all / 1024.0, 1),
+            "used_kb": round(used_all / 1024.0, 1),
+            "unused_kb": round(unused_all / 1024.0, 1),
+            "unused_pct": round(unused_all / total_all * 100.0, 1) if total_all else 0.0,
+        },
+        "count": len(items),
+        "total_items": len(rows),
+        "truncated": len(rows) > len(items),
+        "items": items,
+    }
+
+
+def summarize_trace(events: list[Any]) -> dict[str, Any]:
+    stats: dict[str, dict[str, Any]] = {}
+    event_count = 0
+    for event in events or []:
+        if not isinstance(event, dict):
+            continue
+        event_count += 1
+        name = str(event.get("name") or event.get("cat") or "unknown")
+        item = stats.setdefault(name, {"name": name, "count": 0, "total_dur_ms": 0.0})
+        item["count"] += 1
+        dur = event.get("dur")
+        if isinstance(dur, (int, float)) and not isinstance(dur, bool) and dur > 0:
+            item["total_dur_ms"] += float(dur) / 1000.0
+    top = sorted(
+        stats.values(), key=lambda item: (-item["total_dur_ms"], -item["count"], item["name"])
+    )[:10]
+    for item in top:
+        item["total_dur_ms"] = round(item["total_dur_ms"], 1)
+    return {"event_count": event_count, "top_events": top}

@@ -31,6 +31,9 @@ from .performance import (
     MAX_RECORDINGS,
     build_recording,
     normalize_cdp_metrics,
+    resolve_used_ranges,
+    summarize_coverage,
+    summarize_trace,
 )
 from .snapshot import (
     count_interactive_nodes,
@@ -536,6 +539,7 @@ class BrowserBackend:
         self._cdp_tasks: set[Any] = set()
         self._perf_recordings: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._perf_seq = 0
+        self._perf_live: dict[str, Any] | None = None
 
     def open(self) -> str:
         if self.browser_path and not Path(self.browser_path).exists():
@@ -1498,6 +1502,19 @@ class BrowserBackend:
                 hint="页面可能已跳转或关闭；稍后重试",
             ) from exc
 
+    def _perf_cdp_enable(self) -> None:
+        try:
+            if self._cdp is not None:
+                from mycdp import performance as cdp_performance
+
+                self._cdp.loop.run_until_complete(
+                    self._cdp.page.send(cdp_performance.enable())
+                )
+            elif self._driver is not None:
+                self._driver.execute_cdp_cmd("Performance.enable", {})
+        except Exception:
+            pass
+
     def _perf_cdp_metrics(self) -> dict[str, Any]:
         raw: dict[str, Any] = {}
         try:
@@ -1562,6 +1579,12 @@ class BrowserBackend:
                 "页面上有未处理的对话框，无法录制性能",
                 hint="先用 dialog 工具 accept/dismiss 处理对话框",
             )
+        if self._perf_live is not None:
+            raise ToolError(
+                "invalid_argument",
+                "有正在进行的交互性能采集，无法开始新的录制",
+                hint="先调用 performance_stop(session) 或结束当前采集",
+            )
 
         raw_caps: dict[str, Any] = {
             "early_injection": False,
@@ -1570,6 +1593,7 @@ class BrowserBackend:
         }
         diagnostics: list[str] = []
         script_id: str | None = None
+        self._perf_cdp_enable()
         try:
             if mode_value == "reload":
                 script_id = self._perf_register_new_document(COLLECTOR_JS)
@@ -1653,6 +1677,565 @@ class BrowserBackend:
                 },
             )
         return rec
+
+    def _perf_store_recording(self, raw: dict[str, Any], mode: str) -> dict[str, Any]:
+        self._perf_seq += 1
+        recording_id = f"r{self._perf_seq}"
+        rec = build_recording(
+            raw,
+            mode=mode,
+            recording_id=recording_id,
+            created_at=datetime.now(timezone.utc).isoformat(),
+        )
+        self._perf_recordings[recording_id] = rec
+        while len(self._perf_recordings) > MAX_RECORDINGS:
+            self._perf_recordings.popitem(last=False)
+        return rec
+
+    def performance_start(self) -> dict[str, Any]:
+        if self._perf_live is not None:
+            raise ToolError(
+                "invalid_argument",
+                "已有进行中的性能采集",
+                hint="先调用 performance_stop(session) 完成当前采集",
+            )
+        if self.has_dialog():
+            raise ToolError(
+                "dialog_open",
+                "页面上有未处理的对话框，无法开始性能采集",
+                hint="先用 dialog 工具 accept/dismiss 处理对话框",
+            )
+        script_id = self._perf_register_new_document(COLLECTOR_JS)
+        try:
+            self.execute_script(COLLECTOR_JS)
+        except Exception as exc:
+            if script_id:
+                self._perf_remove_new_document(script_id)
+            raise ToolError(
+                "performance_failed",
+                f"启动性能采集失败：{type(exc).__name__}: {str(exc)[:200]}",
+                hint="确认页面已加载且浏览器仍可操作",
+            ) from exc
+        baseline = self._perf_cdp_metrics()
+        self._perf_live = {
+            "script_id": script_id,
+            "baseline_metrics": baseline,
+            "started_at": time.monotonic(),
+        }
+        return {
+            "started": True,
+            "hint": "执行交互操作序列后调用 performance_stop(session) 获取 recording。",
+        }
+
+    def performance_stop(self) -> dict[str, Any]:
+        state = self._perf_live
+        if state is None:
+            raise ToolError(
+                "invalid_argument",
+                "没有正在进行的性能采集",
+                hint="先调用 performance_start(session)",
+            )
+        self._perf_live = None
+        script_id = state.get("script_id")
+        diagnostics: list[str] = []
+        try:
+            raw = self._perf_dump_collector()
+            if not isinstance(raw, dict):
+                raise ToolError(
+                    "performance_failed",
+                    "采集器未返回有效结果（页面可能已跳转或关闭）",
+                    hint="SPA 软路由可正常采集；硬导航后请重新 performance_start",
+                )
+        finally:
+            if script_id:
+                self._perf_remove_new_document(script_id)
+        metrics = self._perf_cdp_metrics()
+        baseline = state.get("baseline_metrics") or {}
+        delta_metrics: dict[str, Any] = {}
+        for key, value in (metrics or {}).items():
+            if (
+                key
+                in (
+                    "script_ms",
+                    "layout_ms",
+                    "recalc_style_ms",
+                    "task_ms",
+                    "layout_count",
+                    "recalc_style_count",
+                )
+                and key in baseline
+            ):
+                try:
+                    diff = float(value) - float(baseline[key])
+                    delta_metrics[key] = round(
+                        max(0.0, diff), 2 if key.endswith("_ms") else 0
+                    )
+                except (TypeError, ValueError):
+                    delta_metrics[key] = value
+            else:
+                delta_metrics[key] = value
+        if metrics and baseline:
+            diagnostics.append("metrics_are_deltas_since_start")
+        if not metrics:
+            diagnostics.append("cdp_metrics_unavailable")
+        raw["metrics"] = delta_metrics
+        raw_caps_js = raw.get("capabilities") if isinstance(raw.get("capabilities"), dict) else {}
+        raw["capabilities"] = {
+            **raw_caps_js,
+            "early_injection": bool(script_id),
+            "wait_timed_out": False,
+            "cdp_metrics": bool(metrics),
+        }
+        raw_diag = raw.get("diagnostics") if isinstance(raw.get("diagnostics"), list) else []
+        raw["diagnostics"] = list(raw_diag) + diagnostics
+        return self._perf_store_recording(raw, "interactive")
+
+    def _coverage_collect_js(
+        self, duration_ms: float, wait_until: str
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        diagnostics: list[str] = []
+        scripts: list[Any] = []
+        if self._cdp is not None:
+            from mycdp import debugger as cdp_debugger
+            from mycdp import profiler as cdp_profiler
+            from mycdp import runtime as cdp_runtime
+
+            loop = self._cdp.loop
+            page = self._cdp.page
+            loop.run_until_complete(page.send(cdp_profiler.enable()))
+            try:
+                loop.run_until_complete(page.send(cdp_debugger.enable()))
+            except Exception:
+                pass
+            loop.run_until_complete(
+                page.send(
+                    cdp_profiler.start_precise_coverage(call_count=False, detailed=False)
+                )
+            )
+            try:
+                self.reload()
+                wait = self.wait_until(
+                    wait_until,
+                    timeout=min(float(self.page_load_timeout or 30.0), 30.0),
+                    min_nodes=0,
+                )
+                if wait.get("timed_out"):
+                    diagnostics.append("wait_until_timeout")
+                if duration_ms > 0:
+                    time.sleep(duration_ms / 1000.0)
+                result = loop.run_until_complete(
+                    page.send(cdp_profiler.take_precise_coverage())
+                )
+                scripts = result[0] if isinstance(result, tuple) else getattr(result, "result", result)
+            finally:
+                try:
+                    loop.run_until_complete(page.send(cdp_profiler.stop_precise_coverage()))
+                except Exception:
+                    pass
+        elif self._driver is not None:
+            self._driver.execute_cdp_cmd("Profiler.enable", {})
+            try:
+                self._driver.execute_cdp_cmd("Debugger.enable", {})
+            except Exception:
+                pass
+            self._driver.execute_cdp_cmd(
+                "Profiler.startPreciseCoverage",
+                {"callCount": False, "detailed": False},
+            )
+            try:
+                self.reload()
+                wait = self.wait_until(
+                    wait_until,
+                    timeout=min(float(self.page_load_timeout or 30.0), 30.0),
+                    min_nodes=0,
+                )
+                if wait.get("timed_out"):
+                    diagnostics.append("wait_until_timeout")
+                if duration_ms > 0:
+                    time.sleep(duration_ms / 1000.0)
+                data = self._driver.execute_cdp_cmd("Profiler.takePreciseCoverage", {})
+                scripts = data.get("result") or [] if isinstance(data, dict) else []
+            finally:
+                try:
+                    self._driver.execute_cdp_cmd("Profiler.stopPreciseCoverage", {})
+                except Exception:
+                    pass
+
+        candidates: list[tuple[str, str, list[tuple[int, int, int]]]] = []
+        seen: set[str] = set()
+        for script in scripts or []:
+            if isinstance(script, dict):
+                sid = str(script.get("scriptId") or "")
+                url = str(script.get("url") or "")
+                functions = script.get("functions") or []
+            else:
+                sid = str(getattr(script, "script_id", "") or "")
+                url = str(getattr(script, "url", "") or "")
+                functions = getattr(script, "functions", None) or []
+            if not sid or sid in seen:
+                continue
+            if url and not (url.startswith("http://") or url.startswith("https://")):
+                continue
+            seen.add(sid)
+            raw_ranges: list[tuple[int, int, int]] = []
+            for function in functions:
+                if isinstance(function, dict):
+                    ranges = function.get("ranges") or []
+                else:
+                    ranges = getattr(function, "ranges", None) or []
+                for rng in ranges:
+                    if isinstance(rng, dict):
+                        count = rng.get("count")
+                        start = rng.get("startOffset", rng.get("start_offset"))
+                        end = rng.get("endOffset", rng.get("end_offset"))
+                    else:
+                        count = getattr(rng, "count", None)
+                        start = getattr(rng, "start_offset", None)
+                        end = getattr(rng, "end_offset", None)
+                    if start is not None and end is not None:
+                        raw_ranges.append((int(start), int(end), int(count or 0)))
+            candidates.append((sid, url, raw_ranges))
+
+        if len(candidates) > 120:
+            diagnostics.append("coverage_script_limit")
+            candidates = candidates[:120]
+        entries: list[dict[str, Any]] = []
+        failed_sources = 0
+        for sid, url, raw_ranges in candidates:
+            source = None
+            try:
+                if self._cdp is not None:
+                    script_id_type = getattr(cdp_runtime, "ScriptId", None)
+                    script_ref = script_id_type(sid) if script_id_type else sid
+                    result = self._cdp.loop.run_until_complete(
+                        self._cdp.page.send(cdp_debugger.get_script_source(script_ref))
+                    )
+                    source = result[0] if isinstance(result, tuple) else result
+                elif self._driver is not None:
+                    data = self._driver.execute_cdp_cmd(
+                        "Debugger.getScriptSource", {"scriptId": sid}
+                    )
+                    if isinstance(data, dict):
+                        source = data.get("scriptSource")
+            except Exception:
+                source = None
+            if not source:
+                failed_sources += 1
+                continue
+            entries.append(
+                {
+                    "id": sid,
+                    "url": url or "(inline)",
+                    "source": str(source),
+                    "used_ranges": resolve_used_ranges(raw_ranges),
+                }
+            )
+        if candidates and not entries:
+            diagnostics.append("coverage_script_source_unavailable")
+        elif failed_sources:
+            diagnostics.append("coverage_script_source_partial")
+        if scripts is not None and not candidates and not diagnostics:
+            diagnostics.append("coverage_no_scripts")
+        return entries, diagnostics
+
+    def _coverage_collect_css(
+        self, duration_ms: float, wait_until: str
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        diagnostics: list[str] = []
+        usage: list[Any] = []
+        texts: dict[str, str] = {}
+        if self._cdp is not None:
+            from mycdp import css as cdp_css
+            from mycdp import dom as cdp_dom
+
+            loop = self._cdp.loop
+            page = self._cdp.page
+            try:
+                loop.run_until_complete(page.send(cdp_dom.enable()))
+            except Exception:
+                pass
+            loop.run_until_complete(page.send(cdp_css.enable()))
+            loop.run_until_complete(page.send(cdp_css.start_rule_usage_tracking()))
+            try:
+                self.reload()
+                wait = self.wait_until(
+                    wait_until,
+                    timeout=min(float(self.page_load_timeout or 30.0), 30.0),
+                    min_nodes=0,
+                )
+                if wait.get("timed_out"):
+                    diagnostics.append("wait_until_timeout")
+                if duration_ms > 0:
+                    time.sleep(duration_ms / 1000.0)
+                usage = list(
+                    loop.run_until_complete(page.send(cdp_css.stop_rule_usage_tracking()))
+                    or []
+                )
+            except Exception:
+                try:
+                    loop.run_until_complete(page.send(cdp_css.stop_rule_usage_tracking()))
+                except Exception:
+                    pass
+                raise
+            sheet_ids: list[str] = []
+            for rule in usage:
+                sid = str(getattr(rule, "style_sheet_id", "") or "")
+                if sid and sid not in sheet_ids:
+                    sheet_ids.append(sid)
+            if len(sheet_ids) > 80:
+                diagnostics.append("coverage_stylesheet_limit")
+                sheet_ids = sheet_ids[:80]
+            for sid in sheet_ids:
+                try:
+                    sheet_ref = cdp_dom.StyleSheetId(sid)
+                    text = loop.run_until_complete(
+                        page.send(cdp_css.get_style_sheet_text(sheet_ref))
+                    )
+                    if isinstance(text, tuple):
+                        text = text[0]
+                    texts[sid] = str(text or "")
+                except Exception:
+                    continue
+        elif self._driver is not None:
+            try:
+                self._driver.execute_cdp_cmd("DOM.enable", {})
+            except Exception:
+                pass
+            self._driver.execute_cdp_cmd("CSS.enable", {})
+            self._driver.execute_cdp_cmd("CSS.startRuleUsageTracking", {})
+            try:
+                self.reload()
+                wait = self.wait_until(
+                    wait_until,
+                    timeout=min(float(self.page_load_timeout or 30.0), 30.0),
+                    min_nodes=0,
+                )
+                if wait.get("timed_out"):
+                    diagnostics.append("wait_until_timeout")
+                if duration_ms > 0:
+                    time.sleep(duration_ms / 1000.0)
+                data = self._driver.execute_cdp_cmd("CSS.stopRuleUsageTracking", {})
+                usage = list(data.get("ruleUsage") or []) if isinstance(data, dict) else []
+            except Exception:
+                try:
+                    self._driver.execute_cdp_cmd("CSS.stopRuleUsageTracking", {})
+                except Exception:
+                    pass
+                raise
+            sheet_ids = []
+            for rule in usage:
+                sid = str(rule.get("styleSheetId") or "") if isinstance(rule, dict) else ""
+                if sid and sid not in sheet_ids:
+                    sheet_ids.append(sid)
+            if len(sheet_ids) > 80:
+                diagnostics.append("coverage_stylesheet_limit")
+                sheet_ids = sheet_ids[:80]
+            for sid in sheet_ids:
+                try:
+                    data = self._driver.execute_cdp_cmd(
+                        "CSS.getStyleSheetText", {"styleSheetId": sid}
+                    )
+                    texts[sid] = str(data.get("text") or "") if isinstance(data, dict) else ""
+                except Exception:
+                    continue
+
+        used_by_sheet: dict[str, list[tuple[int, int]]] = {}
+        for rule in usage:
+            if isinstance(rule, dict):
+                sid = str(rule.get("styleSheetId") or "")
+                used = bool(rule.get("used"))
+                start = rule.get("startOffset")
+                end = rule.get("endOffset")
+            else:
+                sid = str(getattr(rule, "style_sheet_id", "") or "")
+                used = bool(getattr(rule, "used", False))
+                start = getattr(rule, "start_offset", None)
+                end = getattr(rule, "end_offset", None)
+            if not sid or not used or start is None or end is None:
+                continue
+            used_by_sheet.setdefault(sid, []).append((int(start), int(end)))
+        entries = [
+            {
+                "id": sid,
+                "url": None,
+                "source": text,
+                "used_ranges": used_by_sheet.get(sid, []),
+            }
+            for sid, text in texts.items()
+            if text
+        ]
+        return entries, diagnostics
+
+    def coverage(
+        self, kind: str = "js", duration_ms: float = 500.0, wait_until: str = "load"
+    ) -> dict[str, Any]:
+        kind_value = (kind or "js").strip().lower()
+        if kind_value not in ("js", "css"):
+            raise ToolError("invalid_argument", f"未知的 coverage kind：{kind}", hint="js / css")
+        try:
+            duration = float(duration_ms)
+        except (TypeError, ValueError) as exc:
+            raise ToolError("invalid_argument", "duration_ms 必须是数字") from exc
+        if duration < 0 or duration > 30000:
+            raise ToolError("invalid_argument", "duration_ms 必须在 0..30000 之间")
+        wait_value = (wait_until or "load").strip().lower()
+        if wait_value not in ("load", "domcontentloaded", "networkidle", "render", "none"):
+            raise ToolError(
+                "invalid_argument",
+                f"未知的 wait_until：{wait_until}",
+                hint="load / domcontentloaded / networkidle / render / none",
+            )
+        if self.has_dialog():
+            raise ToolError(
+                "dialog_open",
+                "页面上有未处理的对话框，无法采集 coverage",
+                hint="先用 dialog 工具 accept/dismiss 处理对话框",
+            )
+        try:
+            if kind_value == "js":
+                entries, diagnostics = self._coverage_collect_js(duration, wait_value)
+            else:
+                entries, diagnostics = self._coverage_collect_css(duration, wait_value)
+        except ToolError:
+            raise
+        except Exception as exc:
+            raise ToolError(
+                "performance_failed",
+                f"{kind_value.upper()} coverage 采集失败：{type(exc).__name__}: {str(exc)[:200]}",
+                hint="确认页面可加载且浏览器支持 CDP Coverage",
+            ) from exc
+        result = summarize_coverage(kind_value, entries)
+        result["wait_until"] = wait_value
+        result["duration_ms"] = duration
+        result["diagnostics"] = list(dict.fromkeys(diagnostics))
+        return result
+
+    def performance_trace(
+        self,
+        output_path: str,
+        mode: str = "reload",
+        duration_ms: float = 1000.0,
+        wait_until: str = "load",
+    ) -> dict[str, Any]:
+        mode_value = (mode or "reload").strip().lower()
+        if mode_value not in ("reload", "collect"):
+            raise ToolError("invalid_argument", f"未知的 mode：{mode}", hint="reload / collect")
+        try:
+            duration = float(duration_ms)
+        except (TypeError, ValueError) as exc:
+            raise ToolError("invalid_argument", "duration_ms 必须是数字") from exc
+        if duration < 100 or duration > 30000:
+            raise ToolError("invalid_argument", "duration_ms 必须在 100..30000 之间")
+        wait_value = (wait_until or "load").strip().lower()
+        if wait_value not in ("load", "domcontentloaded", "networkidle", "render", "none"):
+            raise ToolError(
+                "invalid_argument",
+                f"未知的 wait_until：{wait_until}",
+                hint="load / domcontentloaded / networkidle / render / none",
+            )
+        if self._cdp is None:
+            raise ToolError(
+                "unsupported_action",
+                "performance_trace 目前仅支持 cdp 模式",
+                hint='调用 session_escalate(session, mode="cdp") 后重试',
+            )
+        if self.has_dialog():
+            raise ToolError(
+                "dialog_open",
+                "页面上有未处理的对话框，无法采集 trace",
+                hint="先用 dialog 工具 accept/dismiss 处理对话框",
+            )
+        import asyncio
+        import hashlib
+        from mycdp import tracing as cdp_tracing
+
+        events: list[Any] = []
+        state = {"complete": False}
+        max_events = 400000
+        page = self._cdp.page
+
+        def on_data(event: Any) -> None:
+            try:
+                value = getattr(event, "value", None) or []
+                remaining = max_events - len(events)
+                if remaining > 0:
+                    events.extend(value[:remaining])
+            except Exception:
+                pass
+
+        def on_complete(event: Any) -> None:
+            state["complete"] = True
+
+        page.add_handler(cdp_tracing.DataCollected, on_data)
+        page.add_handler(cdp_tracing.TracingComplete, on_complete)
+        wait_timed_out = False
+        try:
+            self._cdp.loop.run_until_complete(
+                page.send(
+                    cdp_tracing.start(
+                        categories="devtools.timeline,v8.execute,loading,blink.user_timing",
+                        transfer_mode="ReportEvents",
+                    )
+                )
+            )
+            if mode_value == "reload":
+                self.reload()
+                wait = self.wait_until(
+                    wait_value,
+                    timeout=min(float(self.page_load_timeout or 30.0), 30.0),
+                    min_nodes=0,
+                )
+                wait_timed_out = bool(wait.get("timed_out"))
+            time.sleep(duration / 1000.0)
+            self._cdp.loop.run_until_complete(page.send(cdp_tracing.end()))
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline and not state["complete"]:
+                self._cdp.loop.run_until_complete(asyncio.sleep(0.05))
+            self._cdp.loop.run_until_complete(asyncio.sleep(0.1))
+        except ToolError:
+            raise
+        except Exception as exc:
+            raise ToolError(
+                "performance_failed",
+                f"trace 采集失败：{type(exc).__name__}: {str(exc)[:200]}",
+                hint="确认页面可加载且 cdp 会话可用",
+            ) from exc
+        finally:
+            handlers = getattr(page, "handlers", None)
+            try:
+                if isinstance(handlers, dict):
+                    for event_type in (cdp_tracing.DataCollected, cdp_tracing.TracingComplete):
+                        for fn in (on_data, on_complete):
+                            try:
+                                if fn in handlers.get(event_type, []):
+                                    handlers[event_type].remove(fn)
+                            except Exception:
+                                pass
+            except Exception:
+                pass
+        truncated = len(events) >= max_events
+        target = Path(output_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(events, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        target.write_bytes(payload)
+        digest = hashlib.sha256(payload).hexdigest()
+        summary = summarize_trace(events)
+        return {
+            "mode": mode_value,
+            "wait_until": wait_value,
+            "duration_ms": duration,
+            "wait_timed_out": wait_timed_out,
+            "complete": bool(state["complete"]),
+            "truncated": truncated,
+            "event_count": summary["event_count"],
+            "top_events": summary["top_events"],
+            "artifact": {
+                "path": str(target.resolve()),
+                "bytes": len(payload),
+                "sha256": digest,
+            },
+            "hint": "原始 trace 已落 artifact；当前提供事件计数与 top_events 摘要，调用栈映射待后续版本。",
+        }
 
     def snapshot(
         self,

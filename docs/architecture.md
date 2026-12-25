@@ -201,7 +201,7 @@ Agent C ─┘   Mcp-Session-Id        │
 | 会话 | `session_open` `session_attach` `session_list` `session_close` `session_share` `session_escalate` |
 | 导航 | `navigate` `reload` `back` `forward` `viewport` `tabs`（list/new/switch/close） |
 | 观测 | `snapshot` `screenshot` `extract` `element_info` `query` `page_info` `console_logs` `network_logs` |
-| 性能 | `performance_record` `performance_summary` `performance_items` `performance_detail` `performance_diff` `performance_view` `network_timing`（P0 + P1 部分；详见 `performance-spec.md`） |
+| 性能 | `performance_record` `performance_summary` `performance_items` `performance_detail` `performance_diff` `performance_view` `network_timing` `coverage` `performance_start` `performance_stop` `performance_trace`（P0 + P1；详见 `performance-spec.md`） |
 | 动作 | `click` `click_at` `type` `fill` `form_state` `press` `select` `hover` `scroll` `drag` `upload` `download` `dialog` `captcha_solve` |
 | 等待 | `wait_for`（visible/text/selector/ref/url/network_quiet） |
 | 逃生 | `js_eval`（默认 readonly；可 off/full） |

@@ -1670,6 +1670,155 @@ def network_timing(
 
 
 @_tool()
+def coverage(
+    session: str,
+    kind: str = "js",
+    duration_ms: float = 500.0,
+    wait_until: str = "load",
+) -> dict:
+    """测量页面未使用的 JS/CSS 代码（CDP Coverage；会刷新当前页面后采集）。
+
+    Args:
+        session: 会话名
+        kind: js（默认）或 css
+        duration_ms: 页面等待完成后的观察时长 0..30000 毫秒
+        wait_until: 刷新后等待策略：load / domcontentloaded / networkidle / render / none
+    """
+    kind_value = (kind or "js").strip().lower()
+    if kind_value not in ("js", "css"):
+        return ToolError(
+            "invalid_argument", f"未知的 coverage kind：{kind}", hint="js / css"
+        ).to_payload()
+    if (
+        isinstance(duration_ms, bool)
+        or not isinstance(duration_ms, (int, float))
+        or not 0 <= float(duration_ms) <= 30000
+    ):
+        return ToolError(
+            "invalid_argument", "duration_ms 必须在 0..30000 之间"
+        ).to_payload()
+    wait_value = (wait_until or "load").strip().lower()
+    if wait_value not in ("load", "domcontentloaded", "networkidle", "render", "none"):
+        return ToolError(
+            "invalid_argument",
+            f"未知的 wait_until：{wait_until}",
+            hint="load / domcontentloaded / networkidle / render / none",
+        ).to_payload()
+
+    def run() -> dict[str, Any]:
+        settings = _get_settings()
+        actor = _get_actor(session, "write")
+
+        def op() -> dict[str, Any]:
+            return actor.backend.coverage(
+                kind=kind_value,
+                duration_ms=float(duration_ms),
+                wait_until=wait_value,
+            )
+
+        call_timeout = max(
+            float(settings.command_timeout),
+            float(settings.page_load_timeout) + float(duration_ms) / 1000.0 + 20.0,
+        )
+        return {"ok": True, "session": session, **actor.call(op, timeout=call_timeout)}
+
+    return _guarded(run)
+
+
+@_tool()
+def performance_start(session: str) -> dict:
+    """开始交互式性能采集（在当前页面观察，直到 performance_stop）。
+
+    适用于 SPA 路由切换、表单提交等操作序列；需要先 navigation 到目标页面。
+
+    Args:
+        session: 会话名
+    """
+    def run() -> dict[str, Any]:
+        actor = _get_actor(session, "write")
+        return {
+            "ok": True,
+            "session": session,
+            **actor.call(lambda: actor.backend.performance_start()),
+        }
+
+    return _guarded(run)
+
+
+@_tool()
+def performance_stop(session: str) -> dict:
+    """停止交互式性能采集并返回 recording 摘要（与 performance_record 同结构）。
+
+    Args:
+        session: 会话名
+    """
+    def run() -> dict[str, Any]:
+        actor = _get_actor(session, "write")
+        rec = actor.call(lambda: actor.backend.performance_stop())
+        return {"ok": True, "session": session, **performance_summary_payload(rec)}
+
+    return _guarded(run)
+
+
+@_tool()
+def performance_trace(
+    session: str,
+    mode: str = "reload",
+    duration_ms: float = 1000.0,
+    wait_until: str = "load",
+) -> dict:
+    """采集 CDP 原始 trace 落 artifact 并返回事件摘要（仅 cdp 模式）。
+
+    Args:
+        session: 会话名
+        mode: reload（刷新并录制）或 collect（在当前页面观察）
+        duration_ms: 采集窗口 100..30000 毫秒（reload 模式在页面等待完成后继续观察）
+        wait_until: reload 模式等待策略：load / domcontentloaded / networkidle / render / none
+    """
+    mode_value = (mode or "reload").strip().lower()
+    if mode_value not in ("reload", "collect"):
+        return ToolError(
+            "invalid_argument", f"未知的 mode：{mode}", hint="reload / collect"
+        ).to_payload()
+    if (
+        isinstance(duration_ms, bool)
+        or not isinstance(duration_ms, (int, float))
+        or not 100 <= float(duration_ms) <= 30000
+    ):
+        return ToolError(
+            "invalid_argument", "duration_ms 必须在 100..30000 之间"
+        ).to_payload()
+    wait_value = (wait_until or "load").strip().lower()
+    if wait_value not in ("load", "domcontentloaded", "networkidle", "render", "none"):
+        return ToolError(
+            "invalid_argument",
+            f"未知的 wait_until：{wait_until}",
+            hint="load / domcontentloaded / networkidle / render / none",
+        ).to_payload()
+
+    def run() -> dict[str, Any]:
+        settings = _get_settings()
+        actor = _get_actor(session, "write")
+        target = _artifact_file(actor, "trace", "json")
+
+        def op() -> dict[str, Any]:
+            return actor.backend.performance_trace(
+                str(target),
+                mode=mode_value,
+                duration_ms=float(duration_ms),
+                wait_until=wait_value,
+            )
+
+        call_timeout = max(
+            float(settings.command_timeout),
+            float(settings.page_load_timeout) + float(duration_ms) / 1000.0 + 25.0,
+        )
+        return {"ok": True, "session": session, **actor.call(op, timeout=call_timeout)}
+
+    return _guarded(run)
+
+
+@_tool()
 def download(session: str, ref: str, timeout: float = 30.0) -> dict:
     """点击元素触发下载，等待文件完成并返回路径。
 

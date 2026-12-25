@@ -13,6 +13,9 @@ from selsnap.performance import (
     query_network_timing,
     render_performance_view,
     render_summary,
+    resolve_used_ranges,
+    summarize_coverage,
+    summarize_trace,
     summary_payload,
 )
 
@@ -452,7 +455,32 @@ def test_normalize_cdp_metrics_maps_cdp_names():
         "layout_count": 8,
         "recalc_style_count": 12,
     }
+    upper = normalize_cdp_metrics(
+        {
+            "ScriptDuration": 0.25,
+            "LayoutDuration": 0.01,
+            "RecalcStyleDuration": 0.005,
+            "TaskDuration": 0.5,
+            "JSHeapUsedSize": 1048576,
+            "Nodes": 42,
+        }
+    )
+    assert upper == {
+        "script_ms": 250.0,
+        "layout_ms": 10.0,
+        "recalc_style_ms": 5.0,
+        "task_ms": 500.0,
+        "js_heap_used_mb": 1.0,
+        "nodes": 42,
+    }
     assert normalize_cdp_metrics({}) == {}
+
+
+def test_resolve_used_ranges_uses_innermost_count():
+    ranges = [(0, 100, 1), (40, 80, 0), (10, 20, 2)]
+    assert resolve_used_ranges(ranges) == [(0, 40), (80, 100)]
+    assert resolve_used_ranges([(0, 50, 0), (10, 20, 0)]) == []
+    assert resolve_used_ranges([(0, 50, 1)]) == [(0, 50)]
 
 
 def test_backend_performance_collect_retention_and_errors(monkeypatch):
@@ -550,8 +578,177 @@ def test_server_registers_performance_tools():
         "performance_diff",
         "performance_view",
         "network_timing",
+        "coverage",
+        "performance_start",
+        "performance_stop",
+        "performance_trace",
     ):
         assert callable(getattr(server, name))
+
+
+def test_summarize_coverage_js_and_merging_ranges():
+    entries = [
+        {
+            "id": "1",
+            "url": "https://x/app.js",
+            "source": "a" * 100,
+            "used_ranges": [(0, 60), (40, 80)],
+        },
+        {
+            "id": "2",
+            "url": "https://x/vendor.js",
+            "source": "b" * 200,
+            "used_ranges": [],
+        },
+        {
+            "id": "3",
+            "url": "(inline)",
+            "source": "c" * 100,
+            "used_ranges": [(0, 100)],
+        },
+        {"id": "4", "url": "https://x/empty.js", "source": "", "used_ranges": []},
+    ]
+    result = summarize_coverage("js", entries)
+    assert result["kind"] == "js"
+    assert result["totals"]["count"] == 3
+    assert result["total_items"] == 3
+    assert [item["url"] for item in result["items"]] == [
+        "https://x/vendor.js",
+        "https://x/app.js",
+        "(inline)",
+    ]
+    assert [item["token"] for item in result["items"]] == ["s1", "s2", "s3"]
+    vendor = result["items"][0]
+    assert vendor["unused_pct"] == 100.0
+    assert vendor["total_kb"] == round(200 / 1024, 1)
+    app = result["items"][1]
+    assert app["used_kb"] == round(80 / 1024, 1)
+    assert app["unused_pct"] == 20.0
+    inline = result["items"][2]
+    assert inline["unused_pct"] == 0.0
+    assert result["totals"]["total_kb"] == round(400 / 1024, 1)
+    assert result["totals"]["used_kb"] == round(180 / 1024, 1)
+    assert result["totals"]["unused_kb"] == round(220 / 1024, 1)
+    assert result["totals"]["unused_pct"] == 55.0
+
+    limited = summarize_coverage("css", entries[:1], limit=1)
+    assert limited["kind"] == "css"
+    assert limited["count"] == 1
+    assert limited["truncated"] is False
+    limited2 = summarize_coverage("js", entries, limit=1)
+    assert limited2["count"] == 1
+    assert limited2["total_items"] == 3
+    assert limited2["truncated"] is True
+    with pytest.raises(ToolError) as info:
+        summarize_coverage("bad", entries)
+    assert info.value.code == "invalid_argument"
+
+
+def test_summarize_trace_events():
+    events = [
+        {"name": "RunTask", "dur": 1500},
+        {"name": "RunTask", "dur": 500},
+        {"name": "FunctionCall", "dur": 2000},
+        {"name": "Foo"},
+        "not-a-dict",
+        {"name": "FunctionCall", "dur": 1000},
+    ]
+    result = summarize_trace(events)
+    assert result["event_count"] == 5
+    assert result["top_events"][0] == {
+        "name": "FunctionCall",
+        "count": 2,
+        "total_dur_ms": 3.0,
+    }
+    assert result["top_events"][1] == {
+        "name": "RunTask",
+        "count": 2,
+        "total_dur_ms": 2.0,
+    }
+    assert result["top_events"][2]["name"] == "Foo"
+    assert summarize_trace([]) == {"event_count": 0, "top_events": []}
+
+
+def test_backend_interactive_performance_start_stop(monkeypatch):
+    backend = BrowserBackend("standard", "", True, capture_logs=False)
+    raw = raw_perf()
+    state = {"removed": []}
+    backend._perf_register_new_document = lambda js: "live-sid"
+    backend._perf_remove_new_document = lambda ident: state["removed"].append(ident)
+    metrics_seq = iter(
+        [
+            {"script_ms": 100.0, "nodes": 10},
+            {"script_ms": 180.5, "nodes": 12},
+        ]
+    )
+    backend._perf_cdp_metrics = lambda: next(metrics_seq)
+
+    def execute_script(expression):
+        if "addObserver" in expression:
+            return {"installed": True}
+        if "__selsnapPerf.dump" in expression:
+            return raw
+        return True
+
+    backend.execute_script = execute_script
+    started = backend.performance_start()
+    assert started["started"] is True
+    with pytest.raises(ToolError) as info:
+        backend.performance_start()
+    assert info.value.code == "invalid_argument"
+    with pytest.raises(ToolError) as info:
+        backend.performance_record(mode="collect", duration_ms=100)
+    assert info.value.code == "invalid_argument"
+
+    rec = backend.performance_stop()
+    assert rec["mode"] == "interactive"
+    assert rec["recording_id"] == "r1"
+    assert rec["runtime_metrics"]["script_ms"] == 80.5
+    assert rec["runtime_metrics"]["nodes"] == 12
+    assert state["removed"] == ["live-sid"]
+    assert "metrics_are_deltas_since_start" in rec["diagnostics"]
+    assert backend.performance_get()["recording_id"] == "r1"
+    with pytest.raises(ToolError) as info:
+        backend.performance_stop()
+    assert info.value.code == "invalid_argument"
+
+
+def test_backend_coverage_wraps_summarize_and_validation(monkeypatch):
+    backend = BrowserBackend("standard", "", True, capture_logs=False)
+    backend._coverage_collect_js = lambda duration, wait: (
+        [
+            {
+                "id": "1",
+                "url": "https://x/a.js",
+                "source": "x" * 100,
+                "used_ranges": [(0, 25)],
+            }
+        ],
+        ["coverage_script_limit"],
+    )
+    result = backend.coverage(kind="js", duration_ms=0, wait_until="load")
+    assert result["kind"] == "js"
+    assert result["totals"]["count"] == 1
+    assert result["items"][0]["unused_pct"] == 75.0
+    assert result["diagnostics"] == ["coverage_script_limit"]
+    assert result["wait_until"] == "load"
+    assert result["duration_ms"] == 0.0
+    with pytest.raises(ToolError) as info:
+        backend.coverage(kind="bad")
+    assert info.value.code == "invalid_argument"
+    with pytest.raises(ToolError) as info:
+        backend.coverage(kind="js", duration_ms=-1)
+    assert info.value.code == "invalid_argument"
+
+
+def test_backend_performance_trace_requires_cdp():
+    backend = BrowserBackend("standard", "", True, capture_logs=False)
+    with pytest.raises(ToolError) as info:
+        backend.performance_trace("/tmp/trace.json", mode="reload", duration_ms=100)
+    assert info.value.code == "unsupported_action"
+    with pytest.raises(ToolError) as info:
+        backend.performance_trace("/tmp/trace.json", mode="bad", duration_ms=100)
+    assert info.value.code == "invalid_argument"
 
 
 def test_resource_timing_fields_and_network_timing_query():
